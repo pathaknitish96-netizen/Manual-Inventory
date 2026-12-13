@@ -1,0 +1,165 @@
+import type { Timestamp } from 'firebase/firestore';
+
+export type UserRole = 'admin' | 'operator';
+
+export const SCHEMA_LIMITS = {
+  CODE_MAX: 40,
+  KEY_MAX: 64,
+  NAME_MAX: 120,
+  DEPT_MAX: 80,
+  DESC_MAX: 250,
+  SHORT_DESC_MAX: 160,
+  UOM_MAX: 24,
+  LOCATION_MAX: 80,
+  REMARKS_MAX: 300,
+  SUPPLIER_MAX: 120,
+  METER_MAX: 40,
+  EMAIL_MAX: 200,
+  KEY_PATTERN: /^[a-zA-Z0-9_\-]+$/,
+  DATE_PATTERN: /^\d{4}-\d{2}-\d{2}$/,
+} as const;
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  active: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Employee {
+  id: string;
+  employeeCode: string;
+  employeeKey: string;
+  employeeName: string;
+  department: string;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Material {
+  id: string;
+  materialCode: string;
+  description: string;
+  uom: string;
+  storageLocation: string;
+  unitRate?: number;
+  openingStock: number;
+  currentStock: number;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface MaterialIssue {
+  id: string;
+  transactionDate: string; // YYYY-MM-DD
+  employeeId: string;
+  employeeCode: string;
+  employeeName: string;
+  department: string;
+  materialId: string;
+  materialCode: string;
+  materialDescription: string;
+  uom: string;
+  quantity: number;
+  balanceAfter: number;
+  remarks: string;
+  issuedByUid: string;
+  issuedByEmail: string;
+  createdAt?: Timestamp;
+}
+
+export type StockMovementType = 'opening' | 'addition' | 'adjustment';
+
+export interface StockMovement {
+  id: string;
+  transactionDate: string;
+  materialId: string;
+  materialCode: string;
+  materialDescription: string;
+  uom: string;
+  movementType: StockMovementType;
+  quantityDelta: number;
+  previousStock: number;
+  newStock: number;
+  storageLocation: string;
+  remarks: string;
+  performedByUid: string;
+  performedByEmail: string;
+  createdAt?: Timestamp;
+}
+
+export interface EquipmentVehicleMapping {
+  id: string;
+  equipmentNumber: string;
+  vehicleNumber: string;
+  equipmentKey: string;
+  vehicleKey: string;
+  description: string;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface DieselLedger {
+  openingStock: number;
+  totalAdded: number;
+  totalIssued: number;
+  availableBalance: number;
+  updatedBy: string;
+  updatedAt?: Timestamp;
+}
+
+export interface DieselStockEntry {
+  id: string;
+  transactionDate: string;
+  entryType: StockMovementType;
+  quantity: number;
+  balanceAfter: number;
+  supplierOrRef: string;
+  remarks: string;
+  performedByUid: string;
+  performedByEmail: string;
+  createdAt?: Timestamp;
+}
+
+export interface DieselIssue {
+  id: string;
+  transactionDate: string;
+  mappingId: string;
+  equipmentNumber: string;
+  vehicleNumber: string;
+  quantity: number;
+  balanceAfter: number;
+  meterReading: string;
+  remarks: string;
+  issuedByUid: string;
+  issuedByEmail: string;
+  createdAt?: Timestamp;
+}
+
+export type DateFilterMode = 'all' | 'single' | 'range' | 'month' | 'year';
+
+export interface DateFilterState {
+  mode: DateFilterMode;
+  singleDate: string;
+  startDate: string;
+  endDate: string;
+  month: string; // YYYY-MM
+  year: string; // YYYY
+}
+
+export type AppTab =
+  | 'dashboard'
+  | 'material-issue'
+  | 'diesel'
+  | 'materials'
+  | 'employees'
+  | 'equipment'
+  | 'reports'
+  | 'import-backup'
+  | 'users';

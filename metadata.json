@@ -1,0 +1,6 @@
+{
+  "name": "Manual Inventory",
+  "description": "EPC site store management application for material inventory, material issue, diesel issue, employee records, and equipment-vehicle mapping.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
