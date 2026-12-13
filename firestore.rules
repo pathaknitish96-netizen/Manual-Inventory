@@ -83,6 +83,10 @@ service cloud.firestore {
       return (a - b) < 0.0001 && (b - a) < 0.0001;
     }
 
+    function hasValidQueryLimit(maxLimit) {
+      return request.query.limit is int && request.query.limit > 0 && request.query.limit <= maxLimit;
+    }
+
     // 3. Entity Validation Blueprints
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
@@ -92,6 +96,7 @@ service cloud.firestore {
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
         data.role in ['master_admin', 'admin', 'operator', 'viewer', 'pending'] &&
         data.active is bool &&
+        (data.role != 'pending' || data.active == false) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -229,10 +234,11 @@ service cloud.firestore {
     // 4. Collection Rules
     match /users/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdminOrAbove());
-      allow list: if isAdminOrAbove();
+      allow list: if isAdminOrAbove() && hasValidQueryLimit(500);
       allow create: if isValidId(uid) && isVerified() && isOwner(uid) &&
         isValidUserProfile(incoming()) &&
         incoming().uid == uid &&
+        incoming().email == request.auth.token.email &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
@@ -257,7 +263,7 @@ service cloud.firestore {
 
     match /employees/{employeeId} {
       allow get: if isValidId(employeeId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(employeeId) && isOperatorOrAbove() &&
         isValidEmployee(incoming()) &&
         incoming().createdBy == request.auth.uid &&
@@ -299,7 +305,7 @@ service cloud.firestore {
 
     match /materials/{materialId} {
       allow get: if isValidId(materialId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(materialId) && isOperatorOrAbove() &&
         isValidMaterial(incoming()) &&
         incoming().createdBy == request.auth.uid &&
@@ -313,7 +319,12 @@ service cloud.firestore {
             !exists(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
             existsAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
             getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.materialId == materialId &&
-            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.previousStock == 0 &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock &&
+            absDiffLessThanEpsilon(
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.quantityDelta,
+              incoming().currentStock
+            )
           )
         );
       allow update: if isValidId(materialId) && isOperatorOrAbove() &&
@@ -322,8 +333,14 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Metadata-only update (Operators & Admins) - cannot alter stock levels
+          // Metadata-only update (Store Operators) - cannot alter materialCode or stock levels
           (
+            incoming().materialCode == existing().materialCode &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['description', 'uom', 'storageLocation', 'unitRate', 'updatedAt'])
+          ) ||
+          // Metadata-only update (Admins, e.g., Excel master import) - cannot alter stock levels
+          (
+            isAdminOrAbove() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'updatedAt'])
           ) ||
           // Atomic Material Issue stock decrement (Operators & Admins) - MUST create a brand-new materialIssues/{lastTxId} in the same transaction
@@ -335,12 +352,13 @@ service cloud.firestore {
             !exists(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)) &&
             existsAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)) &&
             getAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)).data.materialId == materialId &&
+            getAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)).data.balanceAfter == incoming().currentStock &&
             absDiffLessThanEpsilon(
               existing().currentStock - incoming().currentStock,
               getAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)).data.quantity
             )
           ) ||
-          // Authorized Admin stock adjustment / bulk opening upload - MUST create a brand-new stockMovements/{lastTxId} in the same transaction
+          // Authorized Admin stock adjustment / bulk opening upload - MUST create a brand-new stockMovements/{lastTxId} with exact validated math
           (
             isAdminOrAbove() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['uom', 'storageLocation', 'openingStock', 'currentStock', 'lastTxId', 'updatedAt']) &&
@@ -348,7 +366,30 @@ service cloud.firestore {
             !exists(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
             existsAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
             getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.materialId == materialId &&
-            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock
+            absDiffLessThanEpsilon(
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.previousStock,
+              existing().currentStock
+            ) &&
+            absDiffLessThanEpsilon(
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.previousStock +
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.quantityDelta,
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock
+            ) &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock &&
+            (
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.movementType != 'addition' ||
+              getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.quantityDelta > 0
+            ) &&
+            (
+              (
+                getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.movementType == 'opening' &&
+                incoming().openingStock == incoming().currentStock
+              ) ||
+              (
+                getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.movementType != 'opening' &&
+                incoming().openingStock == existing().openingStock
+              )
+            )
           )
         );
       allow delete: if isValidId(materialId) && isAdminOrAbove();
@@ -356,14 +397,22 @@ service cloud.firestore {
 
     match /materialIssues/{issueId} {
       allow get: if isValidId(issueId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(issueId) && isOperatorOrAbove() &&
         isValidMaterialIssue(incoming()) &&
         incoming().issuedByUid == request.auth.uid &&
+        incoming().issuedByEmail == request.auth.token.email &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/employees/$(incoming().employeeId)) &&
+        get(/databases/$(database)/documents/employees/$(incoming().employeeId)).data.employeeCode == incoming().employeeCode &&
+        get(/databases/$(database)/documents/employees/$(incoming().employeeId)).data.employeeName == incoming().employeeName &&
+        get(/databases/$(database)/documents/employees/$(incoming().employeeId)).data.department == incoming().department &&
         exists(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
+        get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.materialCode == incoming().materialCode &&
+        get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.description == incoming().materialDescription &&
+        get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.uom == incoming().uom &&
         getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.lastTxId == issueId &&
+        incoming().balanceAfter == getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock &&
         getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock < get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock &&
         getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock >= 0 &&
         absDiffLessThanEpsilon(
@@ -375,19 +424,39 @@ service cloud.firestore {
 
     match /stockMovements/{movementId} {
       allow get: if isValidId(movementId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(movementId) && isAdminOrAbove() &&
         isValidStockMovement(incoming()) &&
         incoming().performedByUid == request.auth.uid &&
+        incoming().performedByEmail == request.auth.token.email &&
         incoming().createdAt == request.time &&
+        absDiffLessThanEpsilon(incoming().previousStock + incoming().quantityDelta, incoming().newStock) &&
+        (incoming().movementType != 'addition' || incoming().quantityDelta > 0) &&
         existsAfter(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
-        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.lastTxId == movementId;
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.lastTxId == movementId &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock == incoming().newStock &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.materialCode == incoming().materialCode &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.description == incoming().materialDescription &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.uom == incoming().uom &&
+        (
+          (
+            exists(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
+            absDiffLessThanEpsilon(
+              incoming().previousStock,
+              get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock
+            )
+          ) ||
+          (
+            !exists(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
+            incoming().previousStock == 0
+          )
+        );
       allow update, delete: if false;
     }
 
     match /equipmentVehicles/{mappingId} {
       allow get: if isValidId(mappingId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(mappingId) && isOperatorOrAbove() &&
         isValidEquipmentVehicle(incoming()) &&
         incoming().createdBy == request.auth.uid &&
@@ -454,15 +523,32 @@ service cloud.firestore {
 
     match /dieselLedger/{ledgerId} {
       allow get: if isValidId(ledgerId) && ledgerId == 'main' && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(10);
       allow create: if isValidId(ledgerId) && ledgerId == 'main' && isAdminOrAbove() &&
         isValidDieselLedger(incoming()) &&
         incoming().updatedBy == request.auth.uid &&
         incoming().updatedAt == request.time &&
+        incoming().totalIssued == 0 &&
         ('lastTxId' in incoming()) &&
         !exists(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
         existsAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
-        getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance;
+        getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance &&
+        (
+          (
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.entryType == 'opening' &&
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity > 0 &&
+            incoming().openingStock == getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity &&
+            incoming().totalAdded == 0 &&
+            incoming().availableBalance == getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity
+          ) ||
+          (
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.entryType in ['addition', 'adjustment'] &&
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity > 0 &&
+            incoming().openingStock == 0 &&
+            incoming().totalAdded == getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity &&
+            incoming().availableBalance == getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity
+          )
+        );
       allow update: if isValidId(ledgerId) && ledgerId == 'main' && isOperatorOrAbove() &&
         isValidDieselLedger(incoming()) &&
         incoming().updatedBy == request.auth.uid &&
@@ -477,6 +563,7 @@ service cloud.firestore {
             incoming().totalIssued > existing().totalIssued &&
             !exists(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)) &&
             existsAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)) &&
+            getAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance &&
             absDiffLessThanEpsilon(
               existing().availableBalance - incoming().availableBalance,
               getAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)).data.quantity
@@ -486,13 +573,54 @@ service cloud.firestore {
               getAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)).data.quantity
             )
           ) ||
-          // Authorized Admin diesel stock addition / adjustment - MUST create a brand-new dieselStockEntries/{lastTxId} in the same transaction
+          // Authorized Admin diesel stock addition / adjustment - MUST create a brand-new dieselStockEntries/{lastTxId} with exact validated math
           (
             isAdminOrAbove() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
             !exists(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
             existsAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
-            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance &&
+            incoming().totalIssued == existing().totalIssued &&
+            absDiffLessThanEpsilon(
+              incoming().availableBalance,
+              existing().availableBalance + getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity
+            ) &&
+            (
+              (
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.entryType == 'opening' &&
+                existing().openingStock == 0 &&
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity > 0 &&
+                incoming().openingStock == getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity &&
+                incoming().totalAdded == existing().totalAdded
+              ) ||
+              (
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.entryType == 'addition' &&
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity > 0 &&
+                incoming().openingStock == existing().openingStock &&
+                absDiffLessThanEpsilon(
+                  incoming().totalAdded,
+                  existing().totalAdded + getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity
+                )
+              ) ||
+              (
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.entryType == 'adjustment' &&
+                getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity != 0 &&
+                incoming().openingStock == existing().openingStock &&
+                (
+                  (
+                    getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity >= 0 &&
+                    absDiffLessThanEpsilon(
+                      incoming().totalAdded,
+                      existing().totalAdded + getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity
+                    )
+                  ) ||
+                  (
+                    getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.quantity < 0 &&
+                    incoming().totalAdded == existing().totalAdded
+                  )
+                )
+              )
+            )
           )
         );
       allow delete: if false;
@@ -500,25 +628,34 @@ service cloud.firestore {
 
     match /dieselStockEntries/{entryId} {
       allow get: if isValidId(entryId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(entryId) && isAdminOrAbove() &&
         isValidDieselStockEntry(incoming()) &&
         incoming().performedByUid == request.auth.uid &&
+        incoming().performedByEmail == request.auth.token.email &&
         incoming().createdAt == request.time &&
+        incoming().quantity != 0 &&
+        (incoming().entryType == 'adjustment' || incoming().quantity > 0) &&
         existsAfter(/databases/$(database)/documents/dieselLedger/main) &&
-        getAfter(/databases/$(database)/documents/dieselLedger/main).data.lastTxId == entryId;
+        getAfter(/databases/$(database)/documents/dieselLedger/main).data.lastTxId == entryId &&
+        getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance == incoming().balanceAfter;
       allow update, delete: if false;
     }
 
     match /dieselIssues/{issueId} {
       allow get: if isValidId(issueId) && isActiveReader();
-      allow list: if isActiveReader();
+      allow list: if isActiveReader() && hasValidQueryLimit(2000);
       allow create: if isValidId(issueId) && isOperatorOrAbove() &&
         isValidDieselIssue(incoming()) &&
         incoming().issuedByUid == request.auth.uid &&
+        incoming().issuedByEmail == request.auth.token.email &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)) &&
+        get(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.equipmentNumber == incoming().equipmentNumber &&
+        get(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.vehicleNumber == incoming().vehicleNumber &&
+        exists(/databases/$(database)/documents/dieselLedger/main) &&
         getAfter(/databases/$(database)/documents/dieselLedger/main).data.lastTxId == issueId &&
+        incoming().balanceAfter == getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance &&
         getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance < get(/databases/$(database)/documents/dieselLedger/main).data.availableBalance &&
         getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance >= 0 &&
         absDiffLessThanEpsilon(

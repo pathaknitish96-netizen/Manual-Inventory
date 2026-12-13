@@ -955,77 +955,84 @@ export async function bulkImportMaterialStock(
   user: User
 ): Promise<ImportSummary> {
   const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
-  const chunkSize = 200; // 2 ops per row max (material + movement)
 
-  for (let i = 0; i < rows.length; i += chunkSize) {
-    const chunk = rows.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
-    let ops = 0;
+  for (const row of rows) {
+    const code = clampStr(row.materialCode, SCHEMA_LIMITS.CODE_MAX);
+    const uom = clampStr(row.uom, SCHEMA_LIMITS.UOM_MAX);
+    const storageLocation = clampStr(row.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX);
+    const stockVal = roundQty(row.openingStock);
 
-    for (const row of chunk) {
-      const code = clampStr(row.materialCode, SCHEMA_LIMITS.CODE_MAX);
-      const uom = clampStr(row.uom, SCHEMA_LIMITS.UOM_MAX);
-      const storageLocation = clampStr(row.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX);
-      const stockVal = roundQty(row.openingStock);
-
-      if (!code || !uom || !Number.isFinite(stockVal) || stockVal < 0) {
-        summary.errors.push(`Invalid stock row for "${code || 'unknown'}"`);
-        continue;
-      }
-
-      const matId = materialDocId(code);
-      const matRef = doc(db, 'materials', matId);
-      const existing = existingMap.get(matId);
-
-      if (!existing) {
-        summary.errors.push(`Material "${code}" not found in Material Master. Upload Material Master first.`);
-        summary.skipped += 1;
-        continue;
-      }
-
-      if (existing.openingStock > 0 && !updateExisting) {
-        summary.skipped += 1;
-        continue;
-      }
-
-      const prevStock = Number(existing.currentStock || 0);
-      const movId = generateId('mov');
-      batch.update(matRef, {
-        uom,
-        storageLocation: storageLocation || existing.storageLocation,
-        openingStock: stockVal,
-        currentStock: stockVal,
-        lastTxId: movId,
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.set(doc(db, 'stockMovements', movId), {
-        transactionDate,
-        materialId: matId,
-        materialCode: existing.materialCode,
-        materialDescription: existing.description,
-        uom,
-        movementType: 'opening',
-        quantityDelta: roundQty(stockVal - prevStock),
-        previousStock: prevStock,
-        newStock: stockVal,
-        storageLocation: storageLocation || existing.storageLocation,
-        remarks: 'Bulk opening stock upload',
-        performedByUid: user.uid,
-        performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
-        createdAt: serverTimestamp(),
-      });
-
-      summary.updated += 1;
-      ops += 2;
+    if (!code || !uom || !Number.isFinite(stockVal) || stockVal < 0) {
+      summary.errors.push(`Invalid stock row for "${code || 'unknown'}"`);
+      continue;
     }
 
-    if (ops > 0) {
-      try {
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, 'materials');
+    const matId = materialDocId(code);
+    const matRef = doc(db, 'materials', matId);
+    const cachedExisting = existingMap.get(matId);
+
+    if (!cachedExisting) {
+      summary.errors.push(`Material "${code}" not found in Material Master. Upload Material Master first.`);
+      summary.skipped += 1;
+      continue;
+    }
+
+    const movId = generateId('mov');
+    const movRef = doc(db, 'stockMovements', movId);
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const matSnap = await tx.get(matRef);
+        if (!matSnap.exists()) {
+          return 'missing' as const;
+        }
+        const liveMat = matSnap.data() as Material;
+        if (liveMat.openingStock > 0 && !updateExisting) {
+          return 'skipped' as const;
+        }
+
+        const prevStock = Number(liveMat.currentStock || 0);
+        const nextLocation = storageLocation || liveMat.storageLocation || '';
+
+        tx.update(matRef, {
+          uom,
+          storageLocation: nextLocation,
+          openingStock: stockVal,
+          currentStock: stockVal,
+          lastTxId: movId,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.set(movRef, {
+          transactionDate,
+          materialId: matId,
+          materialCode: liveMat.materialCode,
+          materialDescription: liveMat.description,
+          uom,
+          movementType: 'opening',
+          quantityDelta: roundQty(stockVal - prevStock),
+          previousStock: prevStock,
+          newStock: stockVal,
+          storageLocation: nextLocation,
+          remarks: 'Bulk opening stock upload',
+          performedByUid: user.uid,
+          performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
+          createdAt: serverTimestamp(),
+        });
+
+        return 'updated' as const;
+      });
+
+      if (outcome === 'missing') {
+        summary.errors.push(`Material "${code}" not found in Material Master. Upload Material Master first.`);
+        summary.skipped += 1;
+      } else if (outcome === 'skipped') {
+        summary.skipped += 1;
+      } else {
+        summary.updated += 1;
       }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `materials/${matId}`);
     }
   }
 
