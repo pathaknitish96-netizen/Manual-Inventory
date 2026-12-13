@@ -27,13 +27,18 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
-      - name: Setup Java 17
+      - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Verify Java 17 installation
+        run: |
+          java -version
+          echo "JAVA_HOME=${JAVA_HOME}"
 
       - name: Install dependencies
         run: |
@@ -50,6 +55,9 @@ jobs:
           fi
           firebase --version
 
+      - name: Download Firestore Emulator
+        run: firebase setup:emulators:firestore
+
       - name: Run TypeScript checks
         run: npm run lint
 
@@ -61,5 +69,5 @@ jobs:
         env:
           VITE_BASE_PATH: /Manual-Inventory/
 
-      - name: Run all 9 Firestore Security Rules runtime tests
+      - name: Run all 10 Firestore Security Rules runtime tests
         run: npm run test:rules

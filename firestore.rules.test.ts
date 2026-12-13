@@ -331,7 +331,7 @@ async function runAtomicDieselIssue(
   });
 }
 
-describe('Manual Inventory — Firestore Security Rules Suite', () => {
+describe('Manual Inventory — Firestore Security Rules Suite (10 Scenarios)', () => {
   let testEnv: RulesTestEnvironment;
 
   before(async () => {
@@ -354,8 +354,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     await testEnv.cleanup();
   });
 
-  it('Scenario 1: Master Admin can bootstrap self, add stock, issue stock, manage users, and perform authorized adjustments', async () => {
-    // Verify bootstrapped Master Admin can self-create even from an empty database
+  it('Test 1: Master Admin access (bootstrap, add/adjust stock, issue stock, manage users)', async () => {
     await testEnv.clearFirestore();
     const masterDb = authedDb(testEnv, USERS.master);
     await assertSucceeds(
@@ -370,11 +369,9 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Re-seed full fixtures for operational checks
     await testEnv.clearFirestore();
     await seedBaseState(testEnv);
 
-    // Add new material with opening stock + audit movement
     await assertSucceeds(
       masterDb.runTransaction(async (tx) => {
         tx.set(masterDb.doc('materials/MAT_STL_12'), {
@@ -408,7 +405,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Perform authorized positive material stock adjustment
     await assertSucceeds(
       masterDb.runTransaction(async (tx) => {
         const matRef = masterDb.doc('materials/MAT_CEM_01');
@@ -441,7 +437,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Issue material and diesel atomically
     await assertSucceeds(
       runAtomicMaterialIssue(masterDb, {
         txId: 'mi_master_1',
@@ -463,7 +458,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Manage users: approve pending user to admin, and demote another admin
     await assertSucceeds(
       masterDb.doc(`users/${USERS.pending.uid}`).update({
         role: 'admin',
@@ -482,10 +476,9 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     );
   });
 
-  it('Scenario 2: Admin cannot modify or promote Master Admin, peer Admins, or self', async () => {
+  it('Test 2: Administrator permissions (approve operator/viewer, manage stock/masters, block Master Admin/peer escalation)', async () => {
     const adminDb = authedDb(testEnv, USERS.admin);
 
-    // Allowed: Admin can approve pending user as operator or viewer
     await assertSucceeds(
       adminDb.doc(`users/${USERS.pending.uid}`).update({
         role: 'operator',
@@ -495,7 +488,40 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Admin cannot modify or deactivate Master Admin
+    // Admin can perform authorized stock addition
+    await assertSucceeds(
+      adminDb.runTransaction(async (tx) => {
+        const matRef = adminDb.doc('materials/MAT_CEM_01');
+        const snap = await tx.get(matRef);
+        const prev = Number(snap.data()!.currentStock);
+        const next = prev + 25;
+        tx.update(matRef, {
+          currentStock: next,
+          lastTxId: 'mov_admin_add_1',
+          storageLocation: 'Yard-A',
+          uom: 'BAG',
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(adminDb.doc('stockMovements/mov_admin_add_1'), {
+          transactionDate: '2026-02-01',
+          materialId: 'MAT_CEM_01',
+          materialCode: 'CEM-01',
+          materialDescription: 'OPC Cement 53 Grade',
+          uom: 'BAG',
+          movementType: 'addition',
+          quantityDelta: 25,
+          previousStock: prev,
+          newStock: next,
+          storageLocation: 'Yard-A',
+          remarks: 'Admin receipt',
+          performedByUid: USERS.admin.uid,
+          performedByEmail: USERS.admin.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Admin cannot modify Master Admin or peer Admin
     await assertFails(
       adminDb.doc(`users/${USERS.master.uid}`).update({
         role: 'viewer',
@@ -504,8 +530,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
         updatedAt: serverTimestamp(),
       })
     );
-
-    // Blocked: Admin cannot modify peer Admin
     await assertFails(
       adminDb.doc(`users/${USERS.admin2.uid}`).update({
         role: 'operator',
@@ -515,7 +539,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Admin cannot promote operator to admin or master_admin
+    // Admin cannot promote anyone to admin or master_admin
     await assertFails(
       adminDb.doc(`users/${USERS.operator.uid}`).update({
         role: 'admin',
@@ -533,25 +557,14 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Admin cannot modify own user record
-    await assertFails(
-      adminDb.doc(`users/${USERS.admin.uid}`).update({
-        role: 'master_admin',
-        active: true,
-        displayName: 'Self Escalate',
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // Blocked: User deletion is forbidden even for Master Admin
+    // User deletion is forbidden even for Master Admin
     const masterDb = authedDb(testEnv, USERS.master);
     await assertFails(masterDb.doc(`users/${USERS.operator.uid}`).delete());
   });
 
-  it('Scenario 3: Store Operator cannot add stock, change stock balances directly, or modify protected material identifiers', async () => {
+  it('Test 3: Store Operator permissions (zero-stock create & safe metadata edits; block stock, materialCode, delete, users)', async () => {
     const opDb = authedDb(testEnv, USERS.operator);
 
-    // Allowed: Operator can create new material with zero opening/current stock
     await assertSucceeds(
       opDb.doc('materials/MAT_BRK_01').set({
         materialCode: 'BRK-01',
@@ -566,7 +579,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Allowed: Operator can update safe metadata when materialCode is unchanged
     await assertSucceeds(
       opDb.doc('materials/MAT_CEM_01').update({
         materialCode: 'CEM-01',
@@ -578,7 +590,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Operator cannot modify protected materialCode
     await assertFails(
       opDb.doc('materials/MAT_CEM_01').update({
         materialCode: 'CEM-RENAMED',
@@ -589,7 +600,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Operator cannot create material with non-zero opening stock
     await assertFails(
       opDb.doc('materials/MAT_SAND_01').set({
         materialCode: 'SAND-01',
@@ -604,7 +614,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Operator cannot perform material stock addition/adjustment
     await assertFails(
       opDb.runTransaction(async (tx) => {
         tx.update(opDb.doc('materials/MAT_CEM_01'), {
@@ -631,7 +640,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Operator cannot add diesel stock
     await assertFails(
       opDb.runTransaction(async (tx) => {
         tx.update(opDb.doc('dieselLedger/main'), {
@@ -657,17 +665,15 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Blocked: Operator cannot delete masters or list users
     await assertFails(opDb.doc('materials/MAT_CEM_01').delete());
     await assertFails(opDb.doc('employees/emp_1').delete());
     await assertFails(opDb.doc('equipmentVehicles/eqv_1').delete());
     await assertFails(opDb.collection('users').limit(10).get());
   });
 
-  it('Scenario 4: View Only cannot create, edit, or delete any records', async () => {
+  it('Test 4: View Only restrictions (bounded reads allowed; create, edit, delete, and issues denied)', async () => {
     const viewerDb = authedDb(testEnv, USERS.viewer);
 
-    // Allowed: View Only can read bounded store collections
     await assertSucceeds(viewerDb.collection('materials').limit(50).get());
     await assertSucceeds(viewerDb.collection('employees').limit(50).get());
     await assertSucceeds(viewerDb.collection('equipmentVehicles').limit(50).get());
@@ -675,7 +681,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     await assertSucceeds(viewerDb.collection('dieselIssues').limit(50).get());
     await assertSucceeds(viewerDb.doc('dieselLedger/main').get());
 
-    // Blocked: Cannot create, update, delete, or issue anywhere
     await assertFails(
       viewerDb.doc('materials/MAT_VIEW_1').set({
         materialCode: 'VIEW-1',
@@ -718,15 +723,62 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     await assertFails(viewerDb.collection('users').limit(10).get());
   });
 
-  it('Scenario 5: Pending, unverified, and unauthenticated users cannot access store collections or self-approve', async () => {
-    // New verified user can only self-create as pending + active: false
+  it('Test 5: Unauthenticated, unverified, and pending user access denial', async () => {
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    await assertFails(unauthDb.doc('materials/MAT_CEM_01').get());
+    await assertFails(unauthDb.collection('materials').limit(10).get());
+    await assertFails(unauthDb.collection('employees').limit(10).get());
+    await assertFails(unauthDb.doc('dieselLedger/main').get());
+    await assertFails(unauthDb.doc(`users/${USERS.master.uid}`).get());
+
+    // Unverified user cannot create even a pending profile
+    const unverifiedDb = authedDb(testEnv, { uid: 'uid_unv', email: 'unv@site.example' }, false);
+    await assertFails(
+      unverifiedDb.doc('users/uid_unv').set({
+        uid: 'uid_unv',
+        email: 'unv@site.example',
+        displayName: 'Unverified',
+        role: 'pending',
+        active: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Pending user can only read own profile, denied access to all store collections
+    const pendingDb = authedDb(testEnv, USERS.pending);
+    await assertSucceeds(pendingDb.doc(`users/${USERS.pending.uid}`).get());
+    await assertFails(pendingDb.doc('materials/MAT_CEM_01').get());
+    await assertFails(pendingDb.collection('materials').limit(20).get());
+    await assertFails(pendingDb.collection('employees').limit(20).get());
+    await assertFails(pendingDb.collection('equipmentVehicles').limit(20).get());
+    await assertFails(pendingDb.collection('materialIssues').limit(20).get());
+    await assertFails(pendingDb.doc('dieselLedger/main').get());
+    await assertFails(pendingDb.collection('dieselIssues').limit(20).get());
+    await assertFails(pendingDb.doc('employeeIndex/EMP_001').get());
+  });
+
+  it('Test 6: Self-promotion to Admin or Master Admin prevention', async () => {
     const newVerifiedDb = authedDb(testEnv, { uid: 'uid_new', email: 'new@site.example' }, true);
+
+    // Cannot self-register with elevated role or active: true
     await assertFails(
       newVerifiedDb.doc('users/uid_new').set({
         uid: 'uid_new',
         email: 'new@site.example',
-        displayName: 'Self Operator',
-        role: 'operator',
+        displayName: 'Self Admin',
+        role: 'admin',
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      newVerifiedDb.doc('users/uid_new').set({
+        uid: 'uid_new',
+        email: 'new@site.example',
+        displayName: 'Self Master Admin',
+        role: 'master_admin',
         active: true,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -755,52 +807,252 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Unverified user cannot even create a pending profile
-    const unverifiedDb = authedDb(testEnv, { uid: 'uid_unv', email: 'unv@site.example' }, false);
-    await assertFails(
-      unverifiedDb.doc('users/uid_unv').set({
-        uid: 'uid_unv',
-        email: 'unv@site.example',
-        displayName: 'Unverified',
-        role: 'pending',
-        active: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // Pending user can read own profile only, cannot read/write store collections or self-approve
+    // Pending user, Operator, and Admin cannot update their own role/active status
     const pendingDb = authedDb(testEnv, USERS.pending);
-    await assertSucceeds(pendingDb.doc(`users/${USERS.pending.uid}`).get());
     await assertFails(
       pendingDb.doc(`users/${USERS.pending.uid}`).update({
-        role: 'operator',
+        role: 'admin',
         active: true,
         displayName: USERS.pending.displayName,
         updatedAt: serverTimestamp(),
       })
     );
-    await assertFails(pendingDb.doc('materials/MAT_CEM_01').get());
-    await assertFails(pendingDb.collection('materials').limit(20).get());
-    await assertFails(pendingDb.collection('employees').limit(20).get());
-    await assertFails(pendingDb.collection('equipmentVehicles').limit(20).get());
-    await assertFails(pendingDb.collection('materialIssues').limit(20).get());
-    await assertFails(pendingDb.doc('dieselLedger/main').get());
-    await assertFails(pendingDb.collection('dieselIssues').limit(20).get());
-    await assertFails(pendingDb.doc('employeeIndex/EMP_001').get());
 
-    // Unauthenticated client cannot read or write anything
-    const unauthDb = testEnv.unauthenticatedContext().firestore();
-    await assertFails(unauthDb.doc('materials/MAT_CEM_01').get());
-    await assertFails(unauthDb.collection('materials').limit(10).get());
-    await assertFails(unauthDb.doc(`users/${USERS.master.uid}`).get());
+    const opDb = authedDb(testEnv, USERS.operator);
+    await assertFails(
+      opDb.doc(`users/${USERS.operator.uid}`).update({
+        role: 'master_admin',
+        active: true,
+        displayName: USERS.operator.displayName,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const adminDb = authedDb(testEnv, USERS.admin);
+    await assertFails(
+      adminDb.doc(`users/${USERS.admin.uid}`).update({
+        role: 'master_admin',
+        active: true,
+        displayName: USERS.admin.displayName,
+        updatedAt: serverTimestamp(),
+      })
+    );
   });
 
-  it('Scenario 6: Material and Diesel issue transactions cannot create negative stock', async () => {
+  it('Test 7: Material issue atomic stock deduction (anti-bypass, master validation, duplicate txId rejection)', async () => {
+    const opDb = authedDb(testEnv, USERS.operator);
+
+    // Valid atomic issue succeeds and deducts 15 BAG (100 -> 85)
+    await assertSucceeds(
+      runAtomicMaterialIssue(opDb, {
+        txId: 'mi_dup_1',
+        materialId: 'MAT_CEM_01',
+        employeeId: 'emp_1',
+        quantity: 15,
+        actorUid: USERS.operator.uid,
+        actorEmail: USERS.operator.email,
+      })
+    );
+
+    const matSnap = await opDb.doc('materials/MAT_CEM_01').get();
+    assert.equal(matSnap.data()!.currentStock, 85);
+
+    // Duplicate transaction ID is rejected and stock stays at 85
+    await assertFails(
+      runAtomicMaterialIssue(opDb, {
+        txId: 'mi_dup_1',
+        materialId: 'MAT_CEM_01',
+        employeeId: 'emp_1',
+        quantity: 15,
+        actorUid: USERS.operator.uid,
+        actorEmail: USERS.operator.email,
+      })
+    );
+    const matSnapAfter = await opDb.doc('materials/MAT_CEM_01').get();
+    assert.equal(matSnapAfter.data()!.currentStock, 85);
+
+    // Direct stock decrement without materialIssues/{lastTxId} fails
+    await assertFails(
+      opDb.doc('materials/MAT_CEM_01').update({
+        currentStock: 70,
+        lastTxId: 'mi_ghost_tx',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Orphan issue document without updating materials/{id} fails
+    await assertFails(
+      opDb.doc('materialIssues/mi_orphan_1').set({
+        transactionDate: '2026-02-01',
+        employeeId: 'emp_1',
+        employeeCode: 'EMP-001',
+        employeeName: 'Ramesh Verma',
+        department: 'Civil',
+        materialId: 'MAT_CEM_01',
+        materialCode: 'CEM-01',
+        materialDescription: 'OPC Cement 53 Grade',
+        uom: 'BAG',
+        quantity: 10,
+        balanceAfter: 75,
+        remarks: 'Orphan issue',
+        issuedByUid: USERS.operator.uid,
+        issuedByEmail: USERS.operator.email,
+        createdAt: serverTimestamp(),
+      })
+    );
+
+    // Forged balanceAfter fails
+    await assertFails(
+      opDb.runTransaction(async (tx) => {
+        tx.update(opDb.doc('materials/MAT_CEM_01'), {
+          currentStock: 75,
+          lastTxId: 'mi_forged_bal',
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(opDb.doc('materialIssues/mi_forged_bal'), {
+          transactionDate: '2026-02-01',
+          employeeId: 'emp_1',
+          employeeCode: 'EMP-001',
+          employeeName: 'Ramesh Verma',
+          department: 'Civil',
+          materialId: 'MAT_CEM_01',
+          materialCode: 'CEM-01',
+          materialDescription: 'OPC Cement 53 Grade',
+          uom: 'BAG',
+          quantity: 10,
+          balanceAfter: 999,
+          remarks: 'Forged balance',
+          issuedByUid: USERS.operator.uid,
+          issuedByEmail: USERS.operator.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Forged employeeCode mismatch vs master fails
+    await assertFails(
+      opDb.runTransaction(async (tx) => {
+        tx.update(opDb.doc('materials/MAT_CEM_01'), {
+          currentStock: 75,
+          lastTxId: 'mi_forged_master',
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(opDb.doc('materialIssues/mi_forged_master'), {
+          transactionDate: '2026-02-01',
+          employeeId: 'emp_1',
+          employeeCode: 'EMP-FAKE',
+          employeeName: 'Ramesh Verma',
+          department: 'Civil',
+          materialId: 'MAT_CEM_01',
+          materialCode: 'CEM-01',
+          materialDescription: 'OPC Cement 53 Grade',
+          uom: 'BAG',
+          quantity: 10,
+          balanceAfter: 75,
+          remarks: 'Fake employee code',
+          issuedByUid: USERS.operator.uid,
+          issuedByEmail: USERS.operator.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Spoofed issuedByEmail != token.email fails
+    await assertFails(
+      runAtomicMaterialIssue(opDb, {
+        txId: 'mi_spoof_email',
+        materialId: 'MAT_CEM_01',
+        employeeId: 'emp_1',
+        quantity: 10,
+        actorUid: USERS.operator.uid,
+        actorEmail: MASTER_EMAIL,
+      })
+    );
+  });
+
+  it('Test 8: Diesel issue atomic stock deduction (anti-bypass, master validation, duplicate txId rejection)', async () => {
+    const opDb = authedDb(testEnv, USERS.operator);
+
+    // Valid atomic diesel issue succeeds and deducts 40 L (500 -> 460)
+    await assertSucceeds(
+      runAtomicDieselIssue(opDb, {
+        txId: 'di_dup_1',
+        mappingId: 'eqv_1',
+        quantity: 40,
+        actorUid: USERS.operator.uid,
+        actorEmail: USERS.operator.email,
+      })
+    );
+
+    const ledgerSnap = await opDb.doc('dieselLedger/main').get();
+    assert.equal(ledgerSnap.data()!.availableBalance, 460);
+
+    // Duplicate diesel transaction ID fails and balance stays at 460
+    await assertFails(
+      runAtomicDieselIssue(opDb, {
+        txId: 'di_dup_1',
+        mappingId: 'eqv_1',
+        quantity: 40,
+        actorUid: USERS.operator.uid,
+        actorEmail: USERS.operator.email,
+      })
+    );
+    const ledgerSnapAfter = await opDb.doc('dieselLedger/main').get();
+    assert.equal(ledgerSnapAfter.data()!.availableBalance, 460);
+
+    // Direct dieselLedger decrement without dieselIssues/{lastTxId} fails
+    await assertFails(
+      opDb.doc('dieselLedger/main').update({
+        totalIssued: 90,
+        availableBalance: 410,
+        lastTxId: 'di_ghost_1',
+        updatedBy: USERS.operator.uid,
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Forged vehicleNumber mismatch against equipmentVehicles master fails
+    await assertFails(
+      opDb.runTransaction(async (tx) => {
+        tx.update(opDb.doc('dieselLedger/main'), {
+          totalIssued: 65,
+          availableBalance: 435,
+          lastTxId: 'di_forged_veh',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(opDb.doc('dieselIssues/di_forged_veh'), {
+          transactionDate: '2026-02-01',
+          mappingId: 'eqv_1',
+          equipmentNumber: 'EQ-101',
+          vehicleNumber: 'FAKE-9999',
+          quantity: 25,
+          balanceAfter: 435,
+          meterReading: '1250',
+          remarks: 'Forged vehicle',
+          issuedByUid: USERS.operator.uid,
+          issuedByEmail: USERS.operator.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Spoofed issuedByEmail != token.email fails
+    await assertFails(
+      runAtomicDieselIssue(opDb, {
+        txId: 'di_spoof_email',
+        mappingId: 'eqv_1',
+        quantity: 10,
+        actorUid: USERS.operator.uid,
+        actorEmail: MASTER_EMAIL,
+      })
+    );
+  });
+
+  it('Test 9: Negative stock prevention (Material issue, Diesel issue, and Admin adjustment below zero)', async () => {
     const opDb = authedDb(testEnv, USERS.operator);
     const adminDb = authedDb(testEnv, USERS.admin);
 
-    // Issuing 101 BAG when only 100 BAG is available fails
     await assertFails(
       runAtomicMaterialIssue(opDb, {
         txId: 'mi_neg_mat',
@@ -812,7 +1064,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Issuing 501 L diesel when only 500 L is available fails
     await assertFails(
       runAtomicDieselIssue(opDb, {
         txId: 'di_neg_diesel',
@@ -823,7 +1074,6 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // Admin negative adjustment below zero fails
     await assertFails(
       adminDb.runTransaction(async (tx) => {
         tx.update(adminDb.doc('materials/MAT_CEM_01'), {
@@ -849,148 +1099,8 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
         });
       })
     );
-  });
 
-  it('Scenario 7: Direct SDK requests cannot bypass balanceAfter, master-record, email identity, or transaction-lock checks', async () => {
-    const opDb = authedDb(testEnv, USERS.operator);
-    const adminDb = authedDb(testEnv, USERS.admin);
-
-    // 1. Direct stock decrement without creating materialIssues/{lastTxId}
-    await assertFails(
-      opDb.doc('materials/MAT_CEM_01').update({
-        currentStock: 80,
-        lastTxId: 'mi_ghost_tx',
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // 2. Creating materialIssues doc without updating materials/{id}
-    await assertFails(
-      opDb.doc('materialIssues/mi_orphan_1').set({
-        transactionDate: '2026-02-01',
-        employeeId: 'emp_1',
-        employeeCode: 'EMP-001',
-        employeeName: 'Ramesh Verma',
-        department: 'Civil',
-        materialId: 'MAT_CEM_01',
-        materialCode: 'CEM-01',
-        materialDescription: 'OPC Cement 53 Grade',
-        uom: 'BAG',
-        quantity: 10,
-        balanceAfter: 90,
-        remarks: 'Orphan issue',
-        issuedByUid: USERS.operator.uid,
-        issuedByEmail: USERS.operator.email,
-        createdAt: serverTimestamp(),
-      })
-    );
-
-    // 3. Forged balanceAfter in an otherwise atomic transaction
-    await assertFails(
-      opDb.runTransaction(async (tx) => {
-        tx.update(opDb.doc('materials/MAT_CEM_01'), {
-          currentStock: 90,
-          lastTxId: 'mi_forged_bal',
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(opDb.doc('materialIssues/mi_forged_bal'), {
-          transactionDate: '2026-02-01',
-          employeeId: 'emp_1',
-          employeeCode: 'EMP-001',
-          employeeName: 'Ramesh Verma',
-          department: 'Civil',
-          materialId: 'MAT_CEM_01',
-          materialCode: 'CEM-01',
-          materialDescription: 'OPC Cement 53 Grade',
-          uom: 'BAG',
-          quantity: 10,
-          balanceAfter: 999,
-          remarks: 'Forged balance',
-          issuedByUid: USERS.operator.uid,
-          issuedByEmail: USERS.operator.email,
-          createdAt: serverTimestamp(),
-        });
-      })
-    );
-
-    // 4. Forged employeeCode/materialCode mismatch against master records
-    await assertFails(
-      opDb.runTransaction(async (tx) => {
-        tx.update(opDb.doc('materials/MAT_CEM_01'), {
-          currentStock: 90,
-          lastTxId: 'mi_forged_master',
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(opDb.doc('materialIssues/mi_forged_master'), {
-          transactionDate: '2026-02-01',
-          employeeId: 'emp_1',
-          employeeCode: 'EMP-FAKE',
-          employeeName: 'Ramesh Verma',
-          department: 'Civil',
-          materialId: 'MAT_CEM_01',
-          materialCode: 'CEM-01',
-          materialDescription: 'OPC Cement 53 Grade',
-          uom: 'BAG',
-          quantity: 10,
-          balanceAfter: 90,
-          remarks: 'Fake employee code',
-          issuedByUid: USERS.operator.uid,
-          issuedByEmail: USERS.operator.email,
-          createdAt: serverTimestamp(),
-        });
-      })
-    );
-
-    // 5. Spoofed issuedByEmail != request.auth.token.email
-    await assertFails(
-      runAtomicMaterialIssue(opDb, {
-        txId: 'mi_spoof_email',
-        materialId: 'MAT_CEM_01',
-        employeeId: 'emp_1',
-        quantity: 10,
-        actorUid: USERS.operator.uid,
-        actorEmail: MASTER_EMAIL,
-      })
-    );
-
-    // 6. Diesel issue with forged vehicleNumber mismatch against equipmentVehicles master
-    await assertFails(
-      opDb.runTransaction(async (tx) => {
-        tx.update(opDb.doc('dieselLedger/main'), {
-          totalIssued: 25,
-          availableBalance: 475,
-          lastTxId: 'di_forged_veh',
-          updatedBy: USERS.operator.uid,
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(opDb.doc('dieselIssues/di_forged_veh'), {
-          transactionDate: '2026-02-01',
-          mappingId: 'eqv_1',
-          equipmentNumber: 'EQ-101',
-          vehicleNumber: 'FAKE-9999',
-          quantity: 25,
-          balanceAfter: 475,
-          meterReading: '1250',
-          remarks: 'Forged vehicle',
-          issuedByUid: USERS.operator.uid,
-          issuedByEmail: USERS.operator.email,
-          createdAt: serverTimestamp(),
-        });
-      })
-    );
-
-    // 7. Diesel ledger deduction without creating dieselIssues/{lastTxId}
-    await assertFails(
-      opDb.doc('dieselLedger/main').update({
-        totalIssued: 50,
-        availableBalance: 450,
-        lastTxId: 'di_ghost_1',
-        updatedBy: USERS.operator.uid,
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // 8. Admin stock movement with invalid previousStock / quantityDelta arithmetic
+    // Invalid stock movement math fails
     await assertFails(
       adminDb.runTransaction(async (tx) => {
         tx.update(adminDb.doc('materials/MAT_CEM_01'), {
@@ -1018,76 +1128,12 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     );
   });
 
-  it('Scenario 8: Duplicate issue transaction IDs are rejected', async () => {
-    const opDb = authedDb(testEnv, USERS.operator);
-
-    // Material issue duplicate txId
-    await assertSucceeds(
-      runAtomicMaterialIssue(opDb, {
-        txId: 'mi_dup_1',
-        materialId: 'MAT_CEM_01',
-        employeeId: 'emp_1',
-        quantity: 15,
-        actorUid: USERS.operator.uid,
-        actorEmail: USERS.operator.email,
-      })
-    );
-
-    await assertFails(
-      runAtomicMaterialIssue(opDb, {
-        txId: 'mi_dup_1',
-        materialId: 'MAT_CEM_01',
-        employeeId: 'emp_1',
-        quantity: 15,
-        actorUid: USERS.operator.uid,
-        actorEmail: USERS.operator.email,
-      })
-    );
-
-    const matSnap = await opDb.doc('materials/MAT_CEM_01').get();
-    assert.equal(matSnap.data()!.currentStock, 85);
-
-    // Diesel issue duplicate txId
-    await assertSucceeds(
-      runAtomicDieselIssue(opDb, {
-        txId: 'di_dup_1',
-        mappingId: 'eqv_1',
-        quantity: 40,
-        actorUid: USERS.operator.uid,
-        actorEmail: USERS.operator.email,
-      })
-    );
-
-    await assertFails(
-      runAtomicDieselIssue(opDb, {
-        txId: 'di_dup_1',
-        mappingId: 'eqv_1',
-        quantity: 40,
-        actorUid: USERS.operator.uid,
-        actorEmail: USERS.operator.email,
-      })
-    );
-
-    const ledgerSnap = await opDb.doc('dieselLedger/main').get();
-    assert.equal(ledgerSnap.data()!.availableBalance, 460);
-  });
-
-  it('Scenario 9: Existing app workflows and historical records remain compatible', async () => {
+  it('Test 10: Historical transaction update/delete prevention and app workflow compatibility', async () => {
     const adminDb = authedDb(testEnv, USERS.admin);
     const opDb = authedDb(testEnv, USERS.operator);
     const masterDb = authedDb(testEnv, USERS.master);
 
-    // 1. Query limits: bounded queries succeed, unbounded / over-limit queries fail
-    await assertSucceeds(opDb.collection('materials').limit(2000).get());
-    await assertSucceeds(adminDb.collection('users').limit(500).get());
-    await assertSucceeds(opDb.collection('dieselLedger').limit(10).get());
-
-    await assertFails(opDb.collection('materials').get());
-    await assertFails(opDb.collection('materials').limit(2001).get());
-    await assertFails(adminDb.collection('users').limit(501).get());
-    await assertFails(opDb.collection('dieselLedger').limit(11).get());
-
-    // 2. Historical issue & movement logs are immutable even for Master Admin
+    // Historical issue and movement records are immutable even for Master Admin
     await assertFails(masterDb.doc('materialIssues/mi_hist_1').update({ quantity: 99 }));
     await assertFails(masterDb.doc('materialIssues/mi_hist_1').delete());
     await assertFails(masterDb.doc('stockMovements/mov_hist_1').update({ quantityDelta: 999 }));
@@ -1097,7 +1143,17 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     await assertFails(masterDb.doc('dieselStockEntries/dse_init_1').update({ quantity: 999 }));
     await assertFails(masterDb.doc('dieselStockEntries/dse_init_1').delete());
 
-    // 3. Admin bulkImportMaterialMasters batch workflow (create zero-stock + update metadata)
+    // Bounded query limits succeed while unbounded / over-limit queries fail
+    await assertSucceeds(opDb.collection('materials').limit(2000).get());
+    await assertSucceeds(adminDb.collection('users').limit(500).get());
+    await assertSucceeds(opDb.collection('dieselLedger').limit(10).get());
+
+    await assertFails(opDb.collection('materials').get());
+    await assertFails(opDb.collection('materials').limit(2001).get());
+    await assertFails(adminDb.collection('users').limit(501).get());
+    await assertFails(opDb.collection('dieselLedger').limit(11).get());
+
+    // Bulk master import batch compatibility
     const masterBatch = adminDb.batch();
     masterBatch.set(adminDb.doc('materials/MAT_AGG_20'), {
       materialCode: 'AGG-20',
@@ -1119,7 +1175,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
     });
     await assertSucceeds(masterBatch.commit());
 
-    // 4. Admin bulkImportMaterialStock per-material atomic transaction workflow
+    // Bulk opening stock atomic transaction compatibility
     await assertSucceeds(
       adminDb.runTransaction(async (tx) => {
         const ref = adminDb.doc('materials/MAT_AGG_20');
@@ -1154,7 +1210,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // 5. Admin restoreBackupBundle supports partially-issued and fully-issued opening balances
+    // Backup restore compatibility for partially-issued material
     await assertSucceeds(
       adminDb.runTransaction(async (tx) => {
         tx.set(adminDb.doc('materials/MAT_RESTORE_PARTIAL'), {
@@ -1188,7 +1244,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // 6. Operator atomic Employee update swapping unique employeeIndex cleanly
+    // Employee index atomic key swap
     await assertSucceeds(
       opDb.runTransaction(async (tx) => {
         tx.delete(opDb.doc('employeeIndex/EMP_001'));
@@ -1207,7 +1263,7 @@ describe('Manual Inventory — Firestore Security Rules Suite', () => {
       })
     );
 
-    // 7. Admin negative diesel adjustment leaves totalAdded unchanged and lowers availableBalance
+    // Negative signed diesel adjustment
     await assertSucceeds(
       adminDb.runTransaction(async (tx) => {
         const ledgerRef = adminDb.doc('dieselLedger/main');
