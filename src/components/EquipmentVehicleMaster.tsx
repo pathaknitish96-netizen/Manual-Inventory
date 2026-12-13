@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { ArrowLeftRight, Edit2, Plus, Search, Trash2, Truck, X } from 'lucide-react';
+import { ArrowLeftRight, Edit2, Plus, Search, Trash2, Truck, Upload, X } from 'lucide-react';
 import {
   addEquipmentVehicleMapping,
   deleteEquipmentVehicleMapping,
@@ -18,6 +18,7 @@ interface EquipmentVehicleMasterProps {
   mappings: EquipmentVehicleMapping[];
   user: User;
   role: UserRole;
+  onGoToImport?: () => void;
   onNotify: (msg: { type: 'success' | 'error'; text: string }) => void;
 }
 
@@ -25,6 +26,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   mappings,
   user,
   role,
+  onGoToImport,
   onNotify,
 }) => {
   const isAdmin = isAdminOrAboveRole(role);
@@ -130,20 +132,32 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
         <div>
           <h2 className="text-xl font-bold text-slate-900">Equipment &amp; Vehicle Master</h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Manual entry only · Strict 1-to-1 paired mapping · {mappings.length} active pairs
+            Strict 1-to-1 paired mapping · {mappings.length} active pairs
           </p>
         </div>
 
-        {canEdit && (
-          <button
-            type="button"
-            onClick={openAdd}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Mapping</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && onGoToImport && (
+            <button
+              type="button"
+              onClick={onGoToImport}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-4 h-4" />
+              <span>Excel Import</span>
+            </button>
+          )}
+          {canEdit && (
+            <button
+              type="button"
+              onClick={openAdd}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Mapping</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {showForm && canEdit && (

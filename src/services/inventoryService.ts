@@ -15,6 +15,11 @@ import {
 } from 'firebase/firestore';
 import { generateId, normalizeCodeKey, roundQty, todayISO } from '../lib/dateFilter';
 import {
+  saveCustomFieldsBatch,
+  type SavedCustomFieldsEntry,
+} from '../lib/customFieldsStore';
+import { resolveMaterialLookup } from '../lib/universalImporter';
+import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   handleFirestoreError,
@@ -849,20 +854,6 @@ export async function issueDieselAtomic(
   }
 }
 
-export interface MaterialMasterImportRow {
-  materialCode: string;
-  description: string;
-  uom: string;
-  unitRate?: number;
-}
-
-export interface MaterialStockImportRow {
-  materialCode: string;
-  openingStock: number;
-  uom: string;
-  storageLocation: string;
-}
-
 export interface ImportSummary {
   created: number;
   updated: number;
@@ -870,172 +861,551 @@ export interface ImportSummary {
   errors: string[];
 }
 
-export async function bulkImportMaterialMasters(
-  rows: MaterialMasterImportRow[],
-  updateExisting: boolean,
-  existingMap: Map<string, Material>,
-  user: User
-): Promise<ImportSummary> {
-  const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
-  const chunkSize = 400;
-
-  for (let i = 0; i < rows.length; i += chunkSize) {
-    const chunk = rows.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
-    let ops = 0;
-
-    for (const row of chunk) {
-      const code = clampStr(row.materialCode, SCHEMA_LIMITS.CODE_MAX);
-      const desc = clampStr(row.description, SCHEMA_LIMITS.DESC_MAX);
-      const uom = clampStr(row.uom, SCHEMA_LIMITS.UOM_MAX);
-      if (!code || !desc || !uom) {
-        summary.errors.push(`Skipped invalid row (${code || 'missing code'})`);
-        continue;
-      }
-
-      const matId = materialDocId(code);
-      const matRef = doc(db, 'materials', matId);
-      const existing = existingMap.get(matId);
-
-      if (existing) {
-        if (!updateExisting) {
-          summary.skipped += 1;
-          continue;
-        }
-        const updatePayload: Record<string, unknown> = {
-          materialCode: code,
-          description: desc,
-          uom,
-          updatedAt: serverTimestamp(),
-        };
-        if (row.unitRate !== undefined && Number.isFinite(row.unitRate) && row.unitRate >= 0) {
-          updatePayload.unitRate = roundQty(row.unitRate);
-        }
-        batch.update(matRef, updatePayload);
-        summary.updated += 1;
-        ops += 1;
-      } else {
-        const createPayload: Record<string, unknown> = {
-          materialCode: code,
-          description: desc,
-          uom,
-          storageLocation: '',
-          openingStock: 0,
-          currentStock: 0,
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (row.unitRate !== undefined && Number.isFinite(row.unitRate) && row.unitRate >= 0) {
-          createPayload.unitRate = roundQty(row.unitRate);
-        }
-        batch.set(matRef, createPayload);
-        summary.created += 1;
-        ops += 1;
-      }
-    }
-
-    if (ops > 0) {
-      try {
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, 'materials');
-      }
-    }
-  }
-
-  return summary;
+export interface UniversalMaterialMasterRow {
+  materialCode: string;
+  description: string;
+  uom: string;
+  storageLocation: string;
+  unitRate?: number;
+  openingStock?: number;
+  targetDocId?: string;
+  customFields?: Record<string, string>;
 }
 
-export async function bulkImportMaterialStock(
-  rows: MaterialStockImportRow[],
-  updateExisting: boolean,
-  transactionDate: string,
-  existingMap: Map<string, Material>,
+export async function universalImportMaterials(
+  rows: UniversalMaterialMasterRow[],
+  options: { updateExisting: boolean; transactionDate: string },
+  existingMaterials: Material[],
   user: User
 ): Promise<ImportSummary> {
   const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
+  const customEntries: SavedCustomFieldsEntry[] = [];
+  const workingList = [...existingMaterials];
+  const seenKeys = new Set<string>();
 
   for (const row of rows) {
     const code = clampStr(row.materialCode, SCHEMA_LIMITS.CODE_MAX);
+    const desc = clampStr(row.description, SCHEMA_LIMITS.DESC_MAX);
     const uom = clampStr(row.uom, SCHEMA_LIMITS.UOM_MAX);
     const storageLocation = clampStr(row.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX);
-    const stockVal = roundQty(row.openingStock);
+    const initStock =
+      row.openingStock !== undefined && Number.isFinite(row.openingStock)
+        ? roundQty(Math.max(0, row.openingStock))
+        : 0;
 
-    if (!code || !uom || !Number.isFinite(stockVal) || stockVal < 0) {
-      summary.errors.push(`Invalid stock row for "${code || 'unknown'}"`);
-      continue;
-    }
-
-    const matId = materialDocId(code);
-    const matRef = doc(db, 'materials', matId);
-    const cachedExisting = existingMap.get(matId);
-
-    if (!cachedExisting) {
-      summary.errors.push(`Material "${code}" not found in Material Master. Upload Material Master first.`);
+    if (!code || !desc || !uom) {
+      summary.errors.push(`Skipped invalid material row (${code || 'missing code'}).`);
       summary.skipped += 1;
       continue;
     }
 
+    const match = resolveMaterialLookup(code, storageLocation, workingList);
+    if (seenKeys.has(match.compositeKey)) {
+      summary.skipped += 1;
+      continue;
+    }
+    seenKeys.add(match.compositeKey);
+
+    const matId = match.targetDocId;
+    const matRef = doc(db, 'materials', matId);
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(matRef);
+        if (snap.exists()) {
+          if (!options.updateExisting) {
+            return 'skipped' as const;
+          }
+          const updatePayload: Record<string, unknown> = {
+            materialCode: code,
+            description: desc,
+            uom,
+            storageLocation: storageLocation || (snap.data() as Material).storageLocation || '',
+            updatedAt: serverTimestamp(),
+          };
+          if (row.unitRate !== undefined && Number.isFinite(row.unitRate) && row.unitRate >= 0) {
+            updatePayload.unitRate = roundQty(row.unitRate);
+          }
+          tx.update(matRef, updatePayload);
+          return 'updated' as const;
+        }
+
+        const movId = initStock > 0 ? generateId('mov') : undefined;
+        const createPayload: Record<string, unknown> = {
+          materialCode: code,
+          description: desc,
+          uom,
+          storageLocation,
+          openingStock: initStock,
+          currentStock: initStock,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (movId) {
+          createPayload.lastTxId = movId;
+        }
+        if (row.unitRate !== undefined && Number.isFinite(row.unitRate) && row.unitRate >= 0) {
+          createPayload.unitRate = roundQty(row.unitRate);
+        }
+        tx.set(matRef, createPayload);
+
+        if (movId) {
+          tx.set(doc(db, 'stockMovements', movId), {
+            transactionDate: SCHEMA_LIMITS.DATE_PATTERN.test(options.transactionDate)
+              ? options.transactionDate
+              : todayISO(),
+            materialId: matId,
+            materialCode: code,
+            materialDescription: desc,
+            uom,
+            movementType: 'opening',
+            quantityDelta: initStock,
+            previousStock: 0,
+            newStock: initStock,
+            storageLocation,
+            remarks: 'Universal import initial opening stock',
+            performedByUid: user.uid,
+            performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
+            createdAt: serverTimestamp(),
+          });
+        }
+        return 'created' as const;
+      });
+
+      if (outcome === 'created') {
+        summary.created += 1;
+        workingList.push({
+          id: matId,
+          materialCode: code,
+          description: desc,
+          uom,
+          storageLocation,
+          openingStock: initStock,
+          currentStock: initStock,
+          createdBy: user.uid,
+        });
+      } else if (outcome === 'updated') {
+        summary.updated += 1;
+      } else {
+        summary.skipped += 1;
+      }
+
+      if (outcome !== 'skipped' && row.customFields && Object.keys(row.customFields).length > 0) {
+        customEntries.push({
+          entityType: 'material',
+          recordKey: matId,
+          label: `${code}${storageLocation ? ` (${storageLocation})` : ''}`,
+          fields: row.customFields,
+          updatedAt: todayISO(),
+        });
+      }
+    } catch (error) {
+      summary.errors.push(
+        `${code}: ${error instanceof Error ? error.message : 'Write failed'}`
+      );
+    }
+  }
+
+  saveCustomFieldsBatch(customEntries);
+  return summary;
+}
+
+export interface UniversalMaterialStockRow {
+  materialCode: string;
+  quantity: number;
+  uom: string;
+  storageLocation: string;
+  transactionDate: string;
+  remarks: string;
+  targetDocId?: string;
+  customFields?: Record<string, string>;
+}
+
+export async function universalImportMaterialStock(
+  rows: UniversalMaterialStockRow[],
+  options: {
+    stockMode: 'opening' | 'addition';
+    overwriteExisting: boolean;
+    fallbackDate: string;
+  },
+  existingMaterials: Material[],
+  user: User
+): Promise<ImportSummary> {
+  const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
+  const customEntries: SavedCustomFieldsEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const row of rows) {
+    const code = clampStr(row.materialCode, SCHEMA_LIMITS.CODE_MAX);
+    const storageLocation = clampStr(row.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX);
+    const qty = roundQty(row.quantity);
+    const txDate = SCHEMA_LIMITS.DATE_PATTERN.test(row.transactionDate)
+      ? row.transactionDate
+      : options.fallbackDate;
+
+    if (!code || !Number.isFinite(qty) || qty < 0 || (options.stockMode === 'addition' && qty <= 0)) {
+      summary.errors.push(`Invalid stock quantity for "${code || 'unknown'}".`);
+      summary.skipped += 1;
+      continue;
+    }
+
+    const match = resolveMaterialLookup(code, storageLocation, existingMaterials);
+    if (seenKeys.has(match.compositeKey)) {
+      summary.skipped += 1;
+      continue;
+    }
+    seenKeys.add(match.compositeKey);
+
+    if (!match.matched) {
+      summary.errors.push(`Material "${code}" not found in Material Master.`);
+      summary.skipped += 1;
+      continue;
+    }
+
+    const matId = row.targetDocId || match.targetDocId;
+    const matRef = doc(db, 'materials', matId);
     const movId = generateId('mov');
     const movRef = doc(db, 'stockMovements', movId);
 
     try {
       const outcome = await runTransaction(db, async (tx) => {
-        const matSnap = await tx.get(matRef);
-        if (!matSnap.exists()) {
-          return 'missing' as const;
-        }
-        const liveMat = matSnap.data() as Material;
-        if (liveMat.openingStock > 0 && !updateExisting) {
-          return 'skipped' as const;
-        }
+        const snap = await tx.get(matRef);
+        if (!snap.exists()) return 'missing' as const;
 
+        const liveMat = snap.data() as Material;
         const prevStock = Number(liveMat.currentStock || 0);
+        const finalUom = clampStr(row.uom || liveMat.uom, SCHEMA_LIMITS.UOM_MAX);
         const nextLocation = storageLocation || liveMat.storageLocation || '';
 
+        if (options.stockMode === 'opening') {
+          if ((liveMat.openingStock > 0 || prevStock > 0) && !options.overwriteExisting) {
+            return 'skipped' as const;
+          }
+          tx.update(matRef, {
+            uom: finalUom,
+            storageLocation: nextLocation,
+            openingStock: qty,
+            currentStock: qty,
+            lastTxId: movId,
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(movRef, {
+            transactionDate: txDate,
+            materialId: matId,
+            materialCode: liveMat.materialCode,
+            materialDescription: liveMat.description,
+            uom: finalUom,
+            movementType: 'opening',
+            quantityDelta: roundQty(qty - prevStock),
+            previousStock: prevStock,
+            newStock: qty,
+            storageLocation: nextLocation,
+            remarks: clampStr(
+              row.remarks || 'Universal opening stock import',
+              SCHEMA_LIMITS.REMARKS_MAX
+            ),
+            performedByUid: user.uid,
+            performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
+            createdAt: serverTimestamp(),
+          });
+          return 'updated' as const;
+        }
+
+        // Addition mode (always > 0)
+        const nextStock = roundQty(prevStock + qty);
         tx.update(matRef, {
-          uom,
+          uom: finalUom,
           storageLocation: nextLocation,
-          openingStock: stockVal,
-          currentStock: stockVal,
+          openingStock: liveMat.openingStock,
+          currentStock: nextStock,
           lastTxId: movId,
           updatedAt: serverTimestamp(),
         });
-
         tx.set(movRef, {
-          transactionDate,
+          transactionDate: txDate,
           materialId: matId,
           materialCode: liveMat.materialCode,
           materialDescription: liveMat.description,
-          uom,
-          movementType: 'opening',
-          quantityDelta: roundQty(stockVal - prevStock),
+          uom: finalUom,
+          movementType: 'addition',
+          quantityDelta: qty,
           previousStock: prevStock,
-          newStock: stockVal,
+          newStock: nextStock,
           storageLocation: nextLocation,
-          remarks: 'Bulk opening stock upload',
+          remarks: clampStr(
+            row.remarks || 'Universal stock receipt import',
+            SCHEMA_LIMITS.REMARKS_MAX
+          ),
           performedByUid: user.uid,
           performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
           createdAt: serverTimestamp(),
         });
-
         return 'updated' as const;
       });
 
       if (outcome === 'missing') {
-        summary.errors.push(`Material "${code}" not found in Material Master. Upload Material Master first.`);
+        summary.errors.push(`Material "${code}" not found in Material Master.`);
         summary.skipped += 1;
       } else if (outcome === 'skipped') {
         summary.skipped += 1;
       } else {
         summary.updated += 1;
+        if (row.customFields && Object.keys(row.customFields).length > 0) {
+          customEntries.push({
+            entityType: 'material',
+            recordKey: matId,
+            label: `${code}${storageLocation ? ` (${storageLocation})` : ''}`,
+            fields: row.customFields,
+            updatedAt: todayISO(),
+          });
+        }
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `materials/${matId}`);
+      summary.errors.push(
+        `${code}: ${error instanceof Error ? error.message : 'Stock import failed'}`
+      );
     }
   }
 
+  saveCustomFieldsBatch(customEntries);
+  return summary;
+}
+
+export interface UniversalEmployeeRow {
+  employeeCode: string;
+  employeeName: string;
+  department: string;
+  customFields?: Record<string, string>;
+}
+
+export async function universalImportEmployees(
+  rows: UniversalEmployeeRow[],
+  options: { updateExisting: boolean },
+  user: User
+): Promise<ImportSummary> {
+  const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
+  const customEntries: SavedCustomFieldsEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const row of rows) {
+    const employeeCode = clampStr(row.employeeCode, SCHEMA_LIMITS.CODE_MAX);
+    const employeeName = clampStr(row.employeeName, SCHEMA_LIMITS.NAME_MAX);
+    const department = clampStr(row.department, SCHEMA_LIMITS.DEPT_MAX);
+
+    if (!employeeCode || !employeeName || !department) {
+      summary.errors.push(`Skipped invalid employee row (${employeeCode || 'missing code'}).`);
+      summary.skipped += 1;
+      continue;
+    }
+
+    const employeeKey = normalizeCodeKey(employeeCode);
+    if (seenKeys.has(employeeKey)) {
+      summary.skipped += 1;
+      continue;
+    }
+    seenKeys.add(employeeKey);
+
+    const idxRef = doc(db, 'employeeIndex', employeeKey);
+    const newEmpId = generateId('emp');
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const idxSnap = await tx.get(idxRef);
+        if (idxSnap.exists()) {
+          if (!options.updateExisting) {
+            return { status: 'skipped' as const, id: '' };
+          }
+          const existingId = String(idxSnap.data().mappingId || '');
+          if (!existingId) return { status: 'skipped' as const, id: '' };
+          tx.update(doc(db, 'employees', existingId), {
+            employeeCode,
+            employeeKey,
+            employeeName,
+            department,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(idxRef, {
+            code: employeeCode,
+            updatedAt: serverTimestamp(),
+          });
+          return { status: 'updated' as const, id: existingId };
+        }
+
+        tx.set(doc(db, 'employees', newEmpId), {
+          employeeCode,
+          employeeKey,
+          employeeName,
+          department,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(idxRef, {
+          mappingId: newEmpId,
+          code: employeeCode,
+          updatedAt: serverTimestamp(),
+        });
+        return { status: 'created' as const, id: newEmpId };
+      });
+
+      if (outcome.status === 'created') summary.created += 1;
+      else if (outcome.status === 'updated') summary.updated += 1;
+      else summary.skipped += 1;
+
+      if (
+        outcome.status !== 'skipped' &&
+        row.customFields &&
+        Object.keys(row.customFields).length > 0
+      ) {
+        customEntries.push({
+          entityType: 'employee',
+          recordKey: outcome.id || employeeKey,
+          label: `${employeeCode} · ${employeeName}`,
+          fields: row.customFields,
+          updatedAt: todayISO(),
+        });
+      }
+    } catch (error) {
+      summary.errors.push(
+        `${employeeCode}: ${error instanceof Error ? error.message : 'Employee import failed'}`
+      );
+    }
+  }
+
+  saveCustomFieldsBatch(customEntries);
+  return summary;
+}
+
+export interface UniversalEquipmentVehicleRow {
+  equipmentNumber: string;
+  vehicleNumber: string;
+  description: string;
+  customFields?: Record<string, string>;
+}
+
+export async function universalImportEquipmentVehicles(
+  rows: UniversalEquipmentVehicleRow[],
+  options: { updateExisting: boolean },
+  user: User
+): Promise<ImportSummary> {
+  const summary: ImportSummary = { created: 0, updated: 0, skipped: 0, errors: [] };
+  const customEntries: SavedCustomFieldsEntry[] = [];
+  const seenEqKeys = new Set<string>();
+  const seenVehKeys = new Set<string>();
+
+  for (const row of rows) {
+    const equipmentNumber = clampStr(row.equipmentNumber, SCHEMA_LIMITS.CODE_MAX);
+    const vehicleNumber = clampStr(row.vehicleNumber, SCHEMA_LIMITS.CODE_MAX);
+    const description = clampStr(row.description || '', SCHEMA_LIMITS.SHORT_DESC_MAX);
+
+    if (!equipmentNumber || !vehicleNumber) {
+      summary.errors.push(
+        `Skipped invalid Equipment–Vehicle row (${equipmentNumber || '?'} / ${vehicleNumber || '?'}).`
+      );
+      summary.skipped += 1;
+      continue;
+    }
+
+    const eqKey = normalizeCodeKey(equipmentNumber);
+    const vehKey = normalizeCodeKey(vehicleNumber);
+    if (seenEqKeys.has(eqKey) || seenVehKeys.has(vehKey)) {
+      summary.skipped += 1;
+      continue;
+    }
+    seenEqKeys.add(eqKey);
+    seenVehKeys.add(vehKey);
+
+    const eqIdxRef = doc(db, 'equipmentIndex', eqKey);
+    const vehIdxRef = doc(db, 'vehicleIndex', vehKey);
+    const newMapId = generateId('eqv');
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const [eqSnap, vehSnap] = await Promise.all([
+          tx.get(eqIdxRef),
+          tx.get(vehIdxRef),
+        ]);
+        const eqExists = eqSnap.exists();
+        const vehExists = vehSnap.exists();
+
+        if (eqExists || vehExists) {
+          const eqId = eqExists ? String(eqSnap.data().mappingId || '') : '';
+          const vehId = vehExists ? String(vehSnap.data().mappingId || '') : '';
+          if (eqExists && vehExists && eqId && eqId === vehId) {
+            if (!options.updateExisting) {
+              return { status: 'skipped' as const, id: eqId };
+            }
+            tx.update(doc(db, 'equipmentVehicles', eqId), {
+              equipmentNumber,
+              vehicleNumber,
+              equipmentKey: eqKey,
+              vehicleKey: vehKey,
+              description,
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(eqIdxRef, { code: equipmentNumber, updatedAt: serverTimestamp() });
+            tx.update(vehIdxRef, { code: vehicleNumber, updatedAt: serverTimestamp() });
+            return { status: 'updated' as const, id: eqId };
+          }
+          return { status: 'conflict' as const, id: '' };
+        }
+
+        tx.set(doc(db, 'equipmentVehicles', newMapId), {
+          equipmentNumber,
+          vehicleNumber,
+          equipmentKey: eqKey,
+          vehicleKey: vehKey,
+          description,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(eqIdxRef, {
+          mappingId: newMapId,
+          code: equipmentNumber,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(vehIdxRef, {
+          mappingId: newMapId,
+          code: vehicleNumber,
+          updatedAt: serverTimestamp(),
+        });
+        return { status: 'created' as const, id: newMapId };
+      });
+
+      if (outcome.status === 'created') summary.created += 1;
+      else if (outcome.status === 'updated') summary.updated += 1;
+      else if (outcome.status === 'conflict') {
+        summary.errors.push(
+          `Conflict for ${equipmentNumber} ↔ ${vehicleNumber}: already paired differently.`
+        );
+        summary.skipped += 1;
+      } else {
+        summary.skipped += 1;
+      }
+
+      if (
+        (outcome.status === 'created' || outcome.status === 'updated') &&
+        row.customFields &&
+        Object.keys(row.customFields).length > 0
+      ) {
+        customEntries.push({
+          entityType: 'equipmentVehicle',
+          recordKey: outcome.id,
+          label: `${equipmentNumber} ↔ ${vehicleNumber}`,
+          fields: row.customFields,
+          updatedAt: todayISO(),
+        });
+      }
+    } catch (error) {
+      summary.errors.push(
+        `${equipmentNumber}: ${error instanceof Error ? error.message : 'Equipment import failed'}`
+      );
+    }
+  }
+
+  saveCustomFieldsBatch(customEntries);
   return summary;
 }
 

@@ -46,6 +46,7 @@ import {
   testConnection,
 } from './lib/firebase';
 import { ensureUserProfile } from './services/inventoryService';
+import type { ImportModule } from './lib/universalImporter';
 import {
   formatRoleLabel,
   isAdminOrAboveRole,
@@ -100,6 +101,8 @@ function AppShell() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
+  const [importModuleHint, setImportModuleHint] =
+    useState<ImportModule>('material_master');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -551,7 +554,10 @@ function AppShell() {
               stockMovements={stockMovements}
               user={user}
               role={effectiveRole}
-              onGoToImport={() => navigate('import-backup')}
+              onGoToImport={() => {
+                setImportModuleHint('material_master');
+                navigate('import-backup');
+              }}
               onNotify={notify}
             />
           )}
@@ -561,6 +567,10 @@ function AppShell() {
               employees={employees}
               user={user}
               role={effectiveRole}
+              onGoToImport={() => {
+                setImportModuleHint('employees');
+                navigate('import-backup');
+              }}
               onNotify={notify}
             />
           )}
@@ -570,6 +580,10 @@ function AppShell() {
               mappings={mappings}
               user={user}
               role={effectiveRole}
+              onGoToImport={() => {
+                setImportModuleHint('equipment_vehicles');
+                navigate('import-backup');
+              }}
               onNotify={notify}
             />
           )}
@@ -595,6 +609,7 @@ function AppShell() {
               dieselIssues={dieselIssues}
               user={user}
               role={effectiveRole}
+              initialModule={importModuleHint}
               onNotify={notify}
             />
           )}
