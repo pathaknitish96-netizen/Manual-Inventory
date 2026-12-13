@@ -9,6 +9,8 @@ import {
   updateMaterialMaster,
 } from '../services/inventoryService';
 import {
+  isAdminOrAboveRole,
+  isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type Material,
   type StockMovement,
@@ -33,6 +35,8 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
   onGoToImport,
   onNotify,
 }) => {
+  const isAdmin = isAdminOrAboveRole(role);
+  const canEdit = isOperatorOrAboveRole(role);
   const [viewMode, setViewMode] = useState<'catalog' | 'history'>('catalog');
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -147,7 +151,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
             openingStock: parsedOpening,
           },
           user,
-          role === 'admin'
+          isAdmin
         );
         onNotify({ type: 'success', text: `Added material ${materialCode.trim()}.` });
       }
@@ -164,7 +168,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
   };
 
   const handleDelete = async (mat: Material) => {
-    if (role !== 'admin') {
+    if (!isAdmin) {
       onNotify({ type: 'error', text: 'Only Administrators can delete materials.' });
       return;
     }
@@ -236,7 +240,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {role === 'admin' && (
+          {isAdmin && (
             <button
               type="button"
               onClick={onGoToImport}
@@ -246,18 +250,20 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
               <span>Excel Import</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={openAdd}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Material</span>
-          </button>
+          {canEdit && (
+            <button
+              type="button"
+              onClick={openAdd}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Material</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {showForm && (
+      {showForm && canEdit && (
         <form
           onSubmit={handleSaveMaterial}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
@@ -357,7 +363,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
               />
             </div>
 
-            {!editing && role === 'admin' && (
+            {!editing && isAdmin && (
               <div>
                 <label htmlFor="mat-opening" className="block text-sm font-medium text-slate-700 mb-1">
                   Opening Stock
@@ -394,7 +400,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
         </form>
       )}
 
-      {adjustTarget && (
+      {adjustTarget && isAdmin && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleAdjustSubmit}
@@ -568,7 +574,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
                     <th className="py-3 px-4 text-right">Opening</th>
                     <th className="py-3 px-4 text-right">Available</th>
                     <th className="py-3 px-4 text-right">Rate / Value</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                    {canEdit && <th className="py-3 px-4 text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
@@ -615,38 +621,40 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
                             '—'
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {role === 'admin' && (
+                        {canEdit && (
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAdjust(mat)}
+                                  className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-blue-700 hover:bg-blue-50 transition-colors"
+                                  title="Adjust stock (Admin)"
+                                >
+                                  <Sliders className="w-4 h-4" />
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => openAdjust(mat)}
-                                className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-blue-700 hover:bg-blue-50 transition-colors"
-                                title="Adjust stock (Admin)"
+                                onClick={() => openEdit(mat)}
+                                className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 transition-colors"
+                                title="Edit material"
                               >
-                                <Sliders className="w-4 h-4" />
+                                <Edit2 className="w-4 h-4" />
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => openEdit(mat)}
-                              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 transition-colors"
-                              title="Edit material"
-                            >
-                              <Edit2 className="w-4 h-4" />
-                            </button>
-                            {role === 'admin' && (
-                              <button
-                                type="button"
-                                onClick={() => handleDelete(mat)}
-                                className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
-                                title="Delete material"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(mat)}
+                                  className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
+                                  title="Delete material"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}

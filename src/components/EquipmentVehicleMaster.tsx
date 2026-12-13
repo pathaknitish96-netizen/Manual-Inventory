@@ -7,6 +7,8 @@ import {
   updateEquipmentVehicleMapping,
 } from '../services/inventoryService';
 import {
+  isAdminOrAboveRole,
+  isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type EquipmentVehicleMapping,
   type UserRole,
@@ -25,6 +27,8 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   role,
   onNotify,
 }) => {
+  const isAdmin = isAdminOrAboveRole(role);
+  const canEdit = isOperatorOrAboveRole(role);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<EquipmentVehicleMapping | null>(null);
@@ -102,7 +106,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   };
 
   const handleDelete = async (item: EquipmentVehicleMapping) => {
-    if (role !== 'admin') {
+    if (!isAdmin) {
       onNotify({ type: 'error', text: 'Only Administrators can delete equipment mappings.' });
       return;
     }
@@ -130,17 +134,19 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openAdd}
-          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Mapping</span>
-        </button>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={openAdd}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Mapping</span>
+          </button>
+        )}
       </div>
 
-      {showForm && (
+      {showForm && canEdit && (
         <form
           onSubmit={handleSubmit}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
@@ -262,7 +268,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
                   <th className="py-3 px-4 text-center w-10">Pair</th>
                   <th className="py-3 px-4">Vehicle Number</th>
                   <th className="py-3 px-4">Description</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  {canEdit && <th className="py-3 px-4 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -280,28 +286,30 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
                     <td className="py-3 px-4 text-slate-600">
                       {item.description || '—'}
                     </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(item)}
-                          className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700 transition-colors"
-                          title="Edit mapping"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        {role === 'admin' && (
+                    {canEdit && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => handleDelete(item)}
-                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
-                            title="Delete mapping"
+                            onClick={() => openEdit(item)}
+                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                            title="Edit mapping"
                           >
-                            <Trash2 className="w-4 h-4" />
+                            <Edit2 className="w-4 h-4" />
                           </button>
-                        )}
-                      </div>
-                    </td>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(item)}
+                              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
+                              title="Delete mapping"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

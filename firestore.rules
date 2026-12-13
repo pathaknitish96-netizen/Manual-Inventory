@@ -31,7 +31,7 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isBootstrappedAdmin() {
+    function isBootstrappedMasterAdmin() {
       return isVerified() && request.auth.token.email == 'pathaknitish96@gmail.com';
     }
 
@@ -39,22 +39,48 @@ service cloud.firestore {
       return /databases/$(database)/documents/users/$(request.auth.uid);
     }
 
-    function isAdmin() {
+    function hasActiveProfile() {
+      return exists(userDocPath()) && get(userDocPath()).data.active == true;
+    }
+
+    function profileRole() {
+      return get(userDocPath()).data.role;
+    }
+
+    function isMasterAdmin() {
       return isVerified() && (
-        isBootstrappedAdmin() ||
-        (exists(userDocPath()) && get(userDocPath()).data.role == 'admin' && get(userDocPath()).data.active == true)
+        isBootstrappedMasterAdmin() ||
+        (hasActiveProfile() && profileRole() == 'master_admin')
       );
     }
 
-    function isActiveStaff() {
+    function isAdminOrAbove() {
       return isVerified() && (
-        isBootstrappedAdmin() ||
-        (exists(userDocPath()) && get(userDocPath()).data.active == true)
+        isBootstrappedMasterAdmin() ||
+        (hasActiveProfile() && profileRole() in ['master_admin', 'admin'])
+      );
+    }
+
+    function isOperatorOrAbove() {
+      return isVerified() && (
+        isBootstrappedMasterAdmin() ||
+        (hasActiveProfile() && profileRole() in ['master_admin', 'admin', 'operator'])
+      );
+    }
+
+    function isActiveReader() {
+      return isVerified() && (
+        isBootstrappedMasterAdmin() ||
+        (hasActiveProfile() && profileRole() in ['master_admin', 'admin', 'operator', 'viewer'])
       );
     }
 
     function isDateString(val) {
       return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function absDiffLessThanEpsilon(a, b) {
+      return (a - b) < 0.0001 && (b - a) < 0.0001;
     }
 
     // 3. Entity Validation Blueprints
@@ -64,7 +90,7 @@ service cloud.firestore {
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        data.role in ['admin', 'operator'] &&
+        data.role in ['master_admin', 'admin', 'operator', 'viewer', 'pending'] &&
         data.active is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -84,12 +110,13 @@ service cloud.firestore {
 
     function isValidMaterial(data) {
       return data.keys().hasAll(['materialCode', 'description', 'uom', 'storageLocation', 'openingStock', 'currentStock', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'openingStock', 'currentStock', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'openingStock', 'currentStock', 'lastTxId', 'createdBy', 'createdAt', 'updatedAt']) &&
         data.materialCode is string && data.materialCode.size() >= 1 && data.materialCode.size() <= 40 &&
         data.description is string && data.description.size() >= 1 && data.description.size() <= 250 &&
         data.uom is string && data.uom.size() >= 1 && data.uom.size() <= 24 &&
         data.storageLocation is string && data.storageLocation.size() <= 80 &&
         (!('unitRate' in data) || (data.unitRate is number && data.unitRate >= 0)) &&
+        (!('lastTxId' in data) || isValidId(data.lastTxId)) &&
         data.openingStock is number && data.openingStock >= 0 &&
         data.currentStock is number && data.currentStock >= 0 &&
         isValidId(data.createdBy) &&
@@ -159,11 +186,12 @@ service cloud.firestore {
 
     function isValidDieselLedger(data) {
       return data.keys().hasAll(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'updatedBy', 'updatedAt']) &&
-        data.keys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
         data.openingStock is number && data.openingStock >= 0 &&
         data.totalAdded is number && data.totalAdded >= 0 &&
         data.totalIssued is number && data.totalIssued >= 0 &&
         data.availableBalance is number && data.availableBalance >= 0 &&
+        (!('lastTxId' in data) || isValidId(data.lastTxId)) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -200,123 +228,174 @@ service cloud.firestore {
 
     // 4. Collection Rules
     match /users/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdminOrAbove());
+      allow list: if isAdminOrAbove();
       allow create: if isValidId(uid) && isVerified() && isOwner(uid) &&
         isValidUserProfile(incoming()) &&
         incoming().uid == uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        incoming().active == true &&
-        (incoming().role == 'operator' || isBootstrappedAdmin());
-      allow update: if isValidId(uid) && isAdmin() &&
+        (
+          (isBootstrappedMasterAdmin() && incoming().role == 'master_admin' && incoming().active == true) ||
+          (incoming().role == 'pending' && incoming().active == false)
+        );
+      allow update: if isValidId(uid) && isAdminOrAbove() &&
+        request.auth.uid != uid &&
         isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'displayName', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'displayName', 'updatedAt']) &&
+        existing().role != 'master_admin' &&
+        (
+          (isMasterAdmin() && incoming().role in ['admin', 'operator', 'viewer', 'pending']) ||
+          (existing().role in ['operator', 'viewer', 'pending'] && incoming().role in ['operator', 'viewer', 'pending'])
+        );
       allow delete: if false;
     }
 
     match /employees/{employeeId} {
-      allow get: if isValidId(employeeId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(employeeId) && isActiveStaff() &&
+      allow get: if isValidId(employeeId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(employeeId) && isOperatorOrAbove() &&
         isValidEmployee(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/employeeIndex/$(incoming().employeeKey)).data.mappingId == employeeId;
-      allow update: if isValidId(employeeId) && isActiveStaff() &&
+      allow update: if isValidId(employeeId) && isOperatorOrAbove() &&
         isValidEmployee(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['employeeCode', 'employeeKey', 'employeeName', 'department', 'updatedAt']) &&
         getAfter(/databases/$(database)/documents/employeeIndex/$(incoming().employeeKey)).data.mappingId == employeeId;
-      allow delete: if isValidId(employeeId) && isAdmin();
+      allow delete: if isValidId(employeeId) && isAdminOrAbove();
     }
 
     match /employeeIndex/{employeeKey} {
-      allow get: if isValidId(employeeKey) && isActiveStaff();
+      allow get: if isValidId(employeeKey) && isActiveReader();
       allow list: if false;
-      allow create: if isValidId(employeeKey) && isActiveStaff() &&
+      allow create: if isValidId(employeeKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/employees/$(incoming().mappingId)).data.employeeKey == employeeKey;
-      allow update: if isValidId(employeeKey) && isActiveStaff() &&
+      allow update: if isValidId(employeeKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         incoming().mappingId == existing().mappingId &&
         getAfter(/databases/$(database)/documents/employees/$(incoming().mappingId)).data.employeeKey == employeeKey;
-      allow delete: if isValidId(employeeKey) && isActiveStaff() && (
-        isAdmin() ||
-        !existsAfter(/databases/$(database)/documents/employees/$(existing().mappingId)) ||
-        getAfter(/databases/$(database)/documents/employees/$(existing().mappingId)).data.employeeKey != employeeKey
+      allow delete: if isValidId(employeeKey) && (
+        isAdminOrAbove() ||
+        (
+          isOperatorOrAbove() && (
+            !existsAfter(/databases/$(database)/documents/employees/$(existing().mappingId)) ||
+            getAfter(/databases/$(database)/documents/employees/$(existing().mappingId)).data.employeeKey != employeeKey
+          )
+        )
       );
     }
 
     match /materials/{materialId} {
-      allow get: if isValidId(materialId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(materialId) && isActiveStaff() &&
+      allow get: if isValidId(materialId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(materialId) && isOperatorOrAbove() &&
         isValidMaterial(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (isAdmin() || (incoming().openingStock == 0 && incoming().currentStock == 0));
-      allow update: if isValidId(materialId) && isActiveStaff() &&
+        (
+          (incoming().openingStock == 0 && incoming().currentStock == 0) ||
+          (
+            isAdminOrAbove() &&
+            ('lastTxId' in incoming()) &&
+            !exists(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
+            existsAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.materialId == materialId &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock
+          )
+        );
+      allow update: if isValidId(materialId) && isOperatorOrAbove() &&
         isValidMaterial(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'openingStock', 'currentStock', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt']) && incoming().currentStock < existing().currentStock && incoming().currentStock >= 0)
+          // Metadata-only update (Operators & Admins) - cannot alter stock levels
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['materialCode', 'description', 'uom', 'storageLocation', 'unitRate', 'updatedAt'])
+          ) ||
+          // Atomic Material Issue stock decrement (Operators & Admins) - MUST create a brand-new materialIssues/{lastTxId} in the same transaction
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'lastTxId', 'updatedAt']) &&
+            ('lastTxId' in incoming()) &&
+            incoming().currentStock < existing().currentStock &&
+            incoming().currentStock >= 0 &&
+            !exists(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)) &&
+            existsAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)) &&
+            getAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)).data.materialId == materialId &&
+            absDiffLessThanEpsilon(
+              existing().currentStock - incoming().currentStock,
+              getAfter(/databases/$(database)/documents/materialIssues/$(incoming().lastTxId)).data.quantity
+            )
+          ) ||
+          // Authorized Admin stock adjustment / bulk opening upload - MUST create a brand-new stockMovements/{lastTxId} in the same transaction
+          (
+            isAdminOrAbove() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['uom', 'storageLocation', 'openingStock', 'currentStock', 'lastTxId', 'updatedAt']) &&
+            ('lastTxId' in incoming()) &&
+            !exists(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
+            existsAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)) &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.materialId == materialId &&
+            getAfter(/databases/$(database)/documents/stockMovements/$(incoming().lastTxId)).data.newStock == incoming().currentStock
+          )
         );
-      allow delete: if isValidId(materialId) && isAdmin();
+      allow delete: if isValidId(materialId) && isAdminOrAbove();
     }
 
     match /materialIssues/{issueId} {
-      allow get: if isValidId(issueId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(issueId) && isActiveStaff() &&
+      allow get: if isValidId(issueId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(issueId) && isOperatorOrAbove() &&
         isValidMaterialIssue(incoming()) &&
         incoming().issuedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/employees/$(incoming().employeeId)) &&
         exists(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.lastTxId == issueId &&
         getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock < get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock &&
         getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock >= 0 &&
-        (get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock - incoming().quantity - getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock) < 0.0001 &&
-        (getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock - (get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock - incoming().quantity)) < 0.0001;
+        absDiffLessThanEpsilon(
+          get(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock - incoming().quantity,
+          getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.currentStock
+        );
       allow update, delete: if false;
     }
 
     match /stockMovements/{movementId} {
-      allow get: if isValidId(movementId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(movementId) && isAdmin() &&
+      allow get: if isValidId(movementId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(movementId) && isAdminOrAbove() &&
         isValidStockMovement(incoming()) &&
         incoming().performedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        existsAfter(/databases/$(database)/documents/materials/$(incoming().materialId));
+        existsAfter(/databases/$(database)/documents/materials/$(incoming().materialId)) &&
+        getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data.lastTxId == movementId;
       allow update, delete: if false;
     }
 
     match /equipmentVehicles/{mappingId} {
-      allow get: if isValidId(mappingId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(mappingId) && isActiveStaff() &&
+      allow get: if isValidId(mappingId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(mappingId) && isOperatorOrAbove() &&
         isValidEquipmentVehicle(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/equipmentIndex/$(incoming().equipmentKey)).data.mappingId == mappingId &&
         getAfter(/databases/$(database)/documents/vehicleIndex/$(incoming().vehicleKey)).data.mappingId == mappingId;
-      allow update: if isValidId(mappingId) && isActiveStaff() &&
+      allow update: if isValidId(mappingId) && isOperatorOrAbove() &&
         isValidEquipmentVehicle(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
@@ -324,92 +403,128 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['equipmentNumber', 'vehicleNumber', 'equipmentKey', 'vehicleKey', 'description', 'updatedAt']) &&
         getAfter(/databases/$(database)/documents/equipmentIndex/$(incoming().equipmentKey)).data.mappingId == mappingId &&
         getAfter(/databases/$(database)/documents/vehicleIndex/$(incoming().vehicleKey)).data.mappingId == mappingId;
-      allow delete: if isValidId(mappingId) && isAdmin();
+      allow delete: if isValidId(mappingId) && isAdminOrAbove();
     }
 
     match /equipmentIndex/{equipmentKey} {
-      allow get: if isValidId(equipmentKey) && isActiveStaff();
+      allow get: if isValidId(equipmentKey) && isActiveReader();
       allow list: if false;
-      allow create: if isValidId(equipmentKey) && isActiveStaff() &&
+      allow create: if isValidId(equipmentKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.equipmentKey == equipmentKey;
-      allow update: if isValidId(equipmentKey) && isActiveStaff() &&
+      allow update: if isValidId(equipmentKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         incoming().mappingId == existing().mappingId &&
         getAfter(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.equipmentKey == equipmentKey;
-      allow delete: if isValidId(equipmentKey) && isActiveStaff() && (
-        isAdmin() ||
-        !existsAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)) ||
-        getAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)).data.equipmentKey != equipmentKey
+      allow delete: if isValidId(equipmentKey) && (
+        isAdminOrAbove() ||
+        (
+          isOperatorOrAbove() && (
+            !existsAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)) ||
+            getAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)).data.equipmentKey != equipmentKey
+          )
+        )
       );
     }
 
     match /vehicleIndex/{vehicleKey} {
-      allow get: if isValidId(vehicleKey) && isActiveStaff();
+      allow get: if isValidId(vehicleKey) && isActiveReader();
       allow list: if false;
-      allow create: if isValidId(vehicleKey) && isActiveStaff() &&
+      allow create: if isValidId(vehicleKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.vehicleKey == vehicleKey;
-      allow update: if isValidId(vehicleKey) && isActiveStaff() &&
+      allow update: if isValidId(vehicleKey) && isOperatorOrAbove() &&
         isValidMappingIndex(incoming()) &&
         incoming().updatedAt == request.time &&
         incoming().mappingId == existing().mappingId &&
         getAfter(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data.vehicleKey == vehicleKey;
-      allow delete: if isValidId(vehicleKey) && isActiveStaff() && (
-        isAdmin() ||
-        !existsAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)) ||
-        getAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)).data.vehicleKey != vehicleKey
+      allow delete: if isValidId(vehicleKey) && (
+        isAdminOrAbove() ||
+        (
+          isOperatorOrAbove() && (
+            !existsAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)) ||
+            getAfter(/databases/$(database)/documents/equipmentVehicles/$(existing().mappingId)).data.vehicleKey != vehicleKey
+          )
+        )
       );
     }
 
     match /dieselLedger/{ledgerId} {
-      allow get: if isValidId(ledgerId) && ledgerId == 'main' && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(ledgerId) && ledgerId == 'main' && isAdmin() &&
-        isValidDieselLedger(incoming()) &&
-        incoming().updatedBy == request.auth.uid &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(ledgerId) && ledgerId == 'main' && isActiveStaff() &&
+      allow get: if isValidId(ledgerId) && ledgerId == 'main' && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(ledgerId) && ledgerId == 'main' && isAdminOrAbove() &&
         isValidDieselLedger(incoming()) &&
         incoming().updatedBy == request.auth.uid &&
         incoming().updatedAt == request.time &&
+        ('lastTxId' in incoming()) &&
+        !exists(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
+        existsAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
+        getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance;
+      allow update: if isValidId(ledgerId) && ledgerId == 'main' && isOperatorOrAbove() &&
+        isValidDieselLedger(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        ('lastTxId' in incoming()) &&
         (
-          isAdmin() ||
+          // Atomic Diesel Issue deduction (Operators & Admins) - MUST create a brand-new dieselIssues/{lastTxId} in the same transaction
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'updatedBy', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
             incoming().availableBalance < existing().availableBalance &&
-            incoming().totalIssued > existing().totalIssued
+            incoming().availableBalance >= 0 &&
+            incoming().totalIssued > existing().totalIssued &&
+            !exists(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)) &&
+            existsAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)) &&
+            absDiffLessThanEpsilon(
+              existing().availableBalance - incoming().availableBalance,
+              getAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)).data.quantity
+            ) &&
+            absDiffLessThanEpsilon(
+              incoming().totalIssued - existing().totalIssued,
+              getAfter(/databases/$(database)/documents/dieselIssues/$(incoming().lastTxId)).data.quantity
+            )
+          ) ||
+          // Authorized Admin diesel stock addition / adjustment - MUST create a brand-new dieselStockEntries/{lastTxId} in the same transaction
+          (
+            isAdminOrAbove() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
+            !exists(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
+            existsAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)) &&
+            getAfter(/databases/$(database)/documents/dieselStockEntries/$(incoming().lastTxId)).data.balanceAfter == incoming().availableBalance
           )
         );
       allow delete: if false;
     }
 
     match /dieselStockEntries/{entryId} {
-      allow get: if isValidId(entryId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(entryId) && isAdmin() &&
+      allow get: if isValidId(entryId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(entryId) && isAdminOrAbove() &&
         isValidDieselStockEntry(incoming()) &&
         incoming().performedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        existsAfter(/databases/$(database)/documents/dieselLedger/main);
+        existsAfter(/databases/$(database)/documents/dieselLedger/main) &&
+        getAfter(/databases/$(database)/documents/dieselLedger/main).data.lastTxId == entryId;
       allow update, delete: if false;
     }
 
     match /dieselIssues/{issueId} {
-      allow get: if isValidId(issueId) && isActiveStaff();
-      allow list: if isActiveStaff();
-      allow create: if isValidId(issueId) && isActiveStaff() &&
+      allow get: if isValidId(issueId) && isActiveReader();
+      allow list: if isActiveReader();
+      allow create: if isValidId(issueId) && isOperatorOrAbove() &&
         isValidDieselIssue(incoming()) &&
         incoming().issuedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)) &&
+        getAfter(/databases/$(database)/documents/dieselLedger/main).data.lastTxId == issueId &&
         getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance < get(/databases/$(database)/documents/dieselLedger/main).data.availableBalance &&
         getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance >= 0 &&
-        (get(/databases/$(database)/documents/dieselLedger/main).data.availableBalance - incoming().quantity - getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance) < 0.0001 &&
-        (getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance - (get(/databases/$(database)/documents/dieselLedger/main).data.availableBalance - incoming().quantity)) < 0.0001;
+        absDiffLessThanEpsilon(
+          get(/databases/$(database)/documents/dieselLedger/main).data.availableBalance - incoming().quantity,
+          getAfter(/databases/$(database)/documents/dieselLedger/main).data.availableBalance
+        );
       allow update, delete: if false;
     }
   }

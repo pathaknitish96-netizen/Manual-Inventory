@@ -1,23 +1,31 @@
 # Security Specification — Manual Inventory
 
 ## 1. Data Invariants
-1. **Verified Staff Only**: All read and write operations require Firebase Authentication with `email_verified == true` and an active staff record (or bootstrapped admin).
-2. **RBAC Enforcement**: Only `admin` users can assign roles, deactivate users, adjust material stock directly, add/reset diesel stock, or delete master records. Operators (`operator`) cannot self-promote to `admin`.
-3. **Immutable Audit Trail**: `materialIssues`, `stockMovements`, `dieselStockEntries`, and `dieselIssues` cannot be updated or deleted once recorded.
-4. **Atomic Stock Integrity**: Every `materialIssues` creation must atomically decrement `materials/{materialId}.currentStock` by the issued quantity without going negative. Every `dieselIssues` creation must atomically decrement `dieselLedger/main.availableBalance` without going negative.
-5. **One-to-One Equipment & Vehicle Uniqueness**: Every `equipmentVehicles` document requires corresponding `equipmentIndex` and `vehicleIndex` lock records written in the same transaction.
-6. **PII Isolation**: User email addresses inside `users/{uid}` are only readable by the document owner or an `admin`.
+1. **Admin Approval Gate**: Every newly signed-in user (except the single verified bootstrapped Master Admin `pathaknitish96@gmail.com`) MUST be created with `role: "pending"` and `active: false`. Pending/inactive users have zero read or write access to any store collections.
+2. **Self-Modification Prohibited**: No user can update their own `users/{uid}` document (`request.auth.uid != uid` on update). Only Master Admin can assign/revoke `admin` roles; Administrators can approve/manage `operator`, `viewer`, and `pending` users only.
+3. **4-Tier Role Hierarchy**:
+   - `master_admin`: Full access.
+   - `admin`: Permitted administrative operations (stock adjustments, diesel stock, bulk imports, master deletions, operator/viewer approvals).
+   - `operator`: Material/Diesel issue transactions and manual master create/edit (with zero initial stock).
+   - `viewer`: Strictly read-only access across store collections.
+4. **Bidirectional Atomic Stock Audit Lock**:
+   - Material stock decrements (`materials/{id}`) are ONLY permitted when coupled in the same atomic transaction with a brand-new `materialIssues/{lastTxId}` document (`!exists(...) && existsAfter(...)`).
+   - Material stock additions/adjustments are ONLY permitted for Admin/Master Admin when coupled with a brand-new `stockMovements/{lastTxId}` document.
+   - Diesel tank balance decrements (`dieselLedger/main`) are ONLY permitted when coupled with a brand-new `dieselIssues/{lastTxId}` document.
+   - Diesel tank openings/additions/adjustments are ONLY permitted for Admin/Master Admin when coupled with a brand-new `dieselStockEntries/{lastTxId}` document.
+5. **Immutable Transaction Ledgers**: `materialIssues`, `stockMovements`, `dieselStockEntries`, and `dieselIssues` cannot be updated or deleted once created.
+6. **PII Isolation**: `users/{uid}` reads are restricted to the owner (`get`) or Admin/Master Admin (`get`, `list`).
 
 ## 2. Dirty Dozen Adversarial Payloads
-1. Unauthenticated read/write to `materials`.
-2. Unverified email user attempting to create an `employees` document.
-3. Self-privilege escalation: user creating `users/{uid}` with `role: "admin"` when not bootstrapped admin.
-4. Operator updating their own `users/{uid}` `role` field to `"admin"`.
-5. Shadow field injection: creating `materials/{id}` with extra ghost field `isVerified: true`.
-6. Operator deleting an `employees/{id}` or `materials/{id}` document.
-7. Negative stock write: updating `materials/{id}` with `currentStock: -5`.
-8. Non-atomic issue spoof: creating `materialIssues/{id}` without decrementing `materials/{id}.currentStock`.
-9. Non-atomic diesel issue spoof: creating `dieselIssues/{id}` without decrementing `dieselLedger/main.availableBalance`.
-10. Operator adding diesel stock to `dieselLedger/main` or `dieselStockEntries`.
-11. Timestamp forgery: creating `materialIssues/{id}` with a client-backdated `createdAt` instead of `request.time`.
-12. Path ID poisoning: creating a document with a >128-character or invalid-character ID.
+1. Unauthenticated read or write to any collection.
+2. Newly signed-in Google user attempting to register with `role: "operator"` or `active: true` instead of `pending` + `active: false`.
+3. User attempting to update their own `users/{uid}` doc to activate themselves or elevate role.
+4. Administrator attempting to promote a user to `admin` or `master_admin`, or modify `master_admin`.
+5. `viewer` user attempting to create an employee, material, mapping, or issue record.
+6. `operator` attempting to decrement `materials/{id}.currentStock` directly without creating a new `materialIssues/{lastTxId}` record.
+7. `operator` attempting to reuse an existing `materialIssues/{txId}` ID via `lastTxId` to replay a stock deduction.
+8. `operator` attempting to decrement `dieselLedger/main.availableBalance` directly without creating a new `dieselIssues/{lastTxId}` record.
+9. `operator` attempting to delete `employees`, `materials`, or `equipmentVehicles`, or adjust `openingStock`.
+10. Negative stock write (`currentStock < 0` or `availableBalance < 0`).
+11. Shadow field injection on any write payload (rejected by `keys().hasOnly(...)`).
+12. Timestamp forgery (`createdAt != request.time` or `updatedAt != request.time`).

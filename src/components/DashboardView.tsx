@@ -9,14 +9,16 @@ import {
   Users,
 } from 'lucide-react';
 import { formatCurrency, formatQty } from '../lib/dateFilter';
-import type {
-  AppTab,
-  DieselIssue,
-  DieselLedger,
-  Employee,
-  EquipmentVehicleMapping,
-  Material,
-  MaterialIssue,
+import {
+  isOperatorOrAboveRole,
+  type AppTab,
+  type DieselIssue,
+  type DieselLedger,
+  type Employee,
+  type EquipmentVehicleMapping,
+  type Material,
+  type MaterialIssue,
+  type UserRole,
 } from '../types/inventory';
 
 interface DashboardViewProps {
@@ -26,6 +28,7 @@ interface DashboardViewProps {
   dieselLedger: DieselLedger | null;
   employees: Employee[];
   mappings: EquipmentVehicleMapping[];
+  role: UserRole;
   onNavigate: (tab: AppTab) => void;
 }
 
@@ -36,8 +39,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   dieselLedger,
   employees,
   mappings,
+  role,
   onNavigate,
 }) => {
+  const canIssue = isOperatorOrAboveRole(role);
   const stockValuation = useMemo(() => {
     const rated = materials.filter(
       (m) => m.unitRate !== undefined && Number.isFinite(m.unitRate)
@@ -157,8 +162,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <h3 className="text-sm font-semibold text-slate-900 mb-3.5">Quick Access</h3>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {[
-            { tab: 'material-issue' as AppTab, label: 'Issue Material', icon: ClipboardList, primary: true },
-            { tab: 'diesel' as AppTab, label: 'Issue Diesel', icon: Fuel, primary: true },
+            {
+              tab: 'material-issue' as AppTab,
+              label: canIssue ? 'Issue Material' : 'Material Issues',
+              icon: ClipboardList,
+              primary: true,
+            },
+            {
+              tab: 'diesel' as AppTab,
+              label: canIssue ? 'Issue Diesel' : 'Diesel Ledger',
+              icon: Fuel,
+              primary: true,
+            },
             { tab: 'materials' as AppTab, label: 'Materials', sub: `${materials.length}`, icon: Package },
             { tab: 'employees' as AppTab, label: 'Employees', sub: `${employees.length}`, icon: Users },
             { tab: 'equipment' as AppTab, label: 'Equip & Vehicles', sub: `${mappings.length}`, icon: Truck },

@@ -2,7 +2,13 @@ import React, { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Edit2, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import { addEmployee, deleteEmployee, updateEmployee } from '../services/inventoryService';
-import { SCHEMA_LIMITS, type Employee, type UserRole } from '../types/inventory';
+import {
+  isAdminOrAboveRole,
+  isOperatorOrAboveRole,
+  SCHEMA_LIMITS,
+  type Employee,
+  type UserRole,
+} from '../types/inventory';
 
 interface EmployeeMasterProps {
   employees: Employee[];
@@ -17,6 +23,8 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
   role,
   onNotify,
 }) => {
+  const isAdmin = isAdminOrAboveRole(role);
+  const canEdit = isOperatorOrAboveRole(role);
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<Employee | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -81,7 +89,7 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
   };
 
   const handleDelete = async (emp: Employee) => {
-    if (role !== 'admin') {
+    if (!isAdmin) {
       onNotify({ type: 'error', text: 'Only Administrators can delete employee records.' });
       return;
     }
@@ -105,17 +113,19 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
             Manual entry only · Duplicate Employee Codes are automatically blocked · {employees.length} records
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openAdd}
-          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Employee</span>
-        </button>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={openAdd}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Employee</span>
+          </button>
+        )}
       </div>
 
-      {showForm && (
+      {showForm && canEdit && (
         <form
           onSubmit={handleSubmit}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
@@ -237,7 +247,7 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
                   <th className="py-3 px-4">Employee Code</th>
                   <th className="py-3 px-4">Employee Name</th>
                   <th className="py-3 px-4">Department</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  {canEdit && <th className="py-3 px-4 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -248,28 +258,30 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
                     </td>
                     <td className="py-3 px-4 font-medium text-slate-900">{emp.employeeName}</td>
                     <td className="py-3 px-4 text-slate-600">{emp.department}</td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(emp)}
-                          className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700 transition-colors"
-                          title="Edit employee"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        {role === 'admin' && (
+                    {canEdit && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => handleDelete(emp)}
-                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
-                            title="Delete employee"
+                            onClick={() => openEdit(emp)}
+                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                            title="Edit employee"
                           >
-                            <Trash2 className="w-4 h-4" />
+                            <Edit2 className="w-4 h-4" />
                           </button>
-                        )}
-                      </div>
-                    </td>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(emp)}
+                              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
+                              title="Delete employee"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

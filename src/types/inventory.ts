@@ -1,6 +1,11 @@
 import type { Timestamp } from 'firebase/firestore';
 
-export type UserRole = 'admin' | 'operator';
+export type UserRole =
+  | 'master_admin'
+  | 'admin'
+  | 'operator'
+  | 'viewer'
+  | 'pending';
 
 export const SCHEMA_LIMITS = {
   CODE_MAX: 40,
@@ -49,6 +54,7 @@ export interface Material {
   unitRate?: number;
   openingStock: number;
   currentStock: number;
+  lastTxId?: string;
   createdBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -110,6 +116,7 @@ export interface DieselLedger {
   totalAdded: number;
   totalIssued: number;
   availableBalance: number;
+  lastTxId?: string;
   updatedBy: string;
   updatedAt?: Timestamp;
 }
@@ -163,3 +170,31 @@ export type AppTab =
   | 'reports'
   | 'import-backup'
   | 'users';
+
+export function isMasterAdminRole(role: UserRole): boolean {
+  return role === 'master_admin';
+}
+
+export function isAdminOrAboveRole(role: UserRole): boolean {
+  return role === 'master_admin' || role === 'admin';
+}
+
+export function isOperatorOrAboveRole(role: UserRole): boolean {
+  return role === 'master_admin' || role === 'admin' || role === 'operator';
+}
+
+export function formatRoleLabel(role: UserRole): string {
+  switch (role) {
+    case 'master_admin':
+      return 'Master Admin';
+    case 'admin':
+      return 'Administrator';
+    case 'operator':
+      return 'Store Operator';
+    case 'viewer':
+      return 'View Only';
+    case 'pending':
+      return 'Pending Approval';
+  }
+}
+

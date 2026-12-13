@@ -56,8 +56,8 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
         user.displayName || user.email?.split('@')[0] || 'Site Staff',
         SCHEMA_LIMITS.NAME_MAX
       ),
-      role: (isBootstrap ? 'admin' : 'operator') as UserRole,
-      active: true,
+      role: (isBootstrap ? 'master_admin' : 'pending') as UserRole,
+      active: isBootstrap,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -231,6 +231,7 @@ export async function addMaterial(
       if (existingSnap.exists()) {
         throw new Error(`Duplicate Material Code "${materialCode}" already exists.`);
       }
+      const movId = isAdmin && openingStock > 0 ? generateId('mov') : undefined;
       const payload: Record<string, unknown> = {
         materialCode,
         description,
@@ -242,13 +243,15 @@ export async function addMaterial(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
+      if (movId) {
+        payload.lastTxId = movId;
+      }
       if (input.unitRate !== undefined && Number.isFinite(input.unitRate) && input.unitRate >= 0) {
         payload.unitRate = roundQty(input.unitRate);
       }
       tx.set(matRef, payload);
 
-      if (isAdmin && openingStock > 0) {
-        const movId = generateId('mov');
+      if (movId) {
         tx.set(doc(db, 'stockMovements', movId), {
           transactionDate: todayISO(),
           materialId: matId,
@@ -363,6 +366,7 @@ export async function adjustMaterialStock(
       const updateFields: Record<string, unknown> = {
         currentStock: newStock,
         storageLocation: nextLocation,
+        lastTxId: movId,
         updatedAt: serverTimestamp(),
       };
       if (input.movementType === 'opening') {
@@ -455,6 +459,7 @@ export async function issueMaterialAtomic(
 
       tx.update(matRef, {
         currentStock: balanceAfter,
+        lastTxId: input.txId,
         updatedAt: serverTimestamp(),
       });
 
@@ -714,6 +719,7 @@ export async function recordDieselStockEntry(
         totalAdded,
         totalIssued,
         availableBalance,
+        lastTxId: input.txId,
         updatedBy: user.uid,
         updatedAt: serverTimestamp(),
       };
@@ -808,6 +814,7 @@ export async function issueDieselAtomic(
       tx.update(ledgerRef, {
         totalIssued,
         availableBalance: balanceAfter,
+        lastTxId: input.txId,
         updatedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
@@ -982,15 +989,16 @@ export async function bulkImportMaterialStock(
       }
 
       const prevStock = Number(existing.currentStock || 0);
+      const movId = generateId('mov');
       batch.update(matRef, {
         uom,
         storageLocation: storageLocation || existing.storageLocation,
         openingStock: stockVal,
         currentStock: stockVal,
+        lastTxId: movId,
         updatedAt: serverTimestamp(),
       });
 
-      const movId = generateId('mov');
       batch.set(doc(db, 'stockMovements', movId), {
         transactionDate,
         materialId: matId,
@@ -1090,25 +1098,53 @@ export async function restoreBackupBundle(
     if (!mat.materialCode || !mat.description || !mat.uom) continue;
     const matId = materialDocId(mat.materialCode);
     const matRef = doc(db, 'materials', matId);
-    const snap = await getDoc(matRef);
-    if (!snap.exists()) {
+    const openingStock = roundQty(Math.max(0, Number(mat.openingStock || 0)));
+    const currentStock = roundQty(Math.max(0, Number(mat.currentStock || 0)));
+    const storageLocation = clampStr(mat.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX);
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(matRef);
+      if (snap.exists()) return;
+      const needsAudit = openingStock > 0 || currentStock > 0;
+      const movId = needsAudit ? generateId('mov') : undefined;
       const payload: Record<string, unknown> = {
         materialCode: clampStr(mat.materialCode, SCHEMA_LIMITS.CODE_MAX),
         description: clampStr(mat.description, SCHEMA_LIMITS.DESC_MAX),
         uom: clampStr(mat.uom, SCHEMA_LIMITS.UOM_MAX),
-        storageLocation: clampStr(mat.storageLocation || '', SCHEMA_LIMITS.LOCATION_MAX),
-        openingStock: roundQty(Math.max(0, Number(mat.openingStock || 0))),
-        currentStock: roundQty(Math.max(0, Number(mat.currentStock || 0))),
+        storageLocation,
+        openingStock,
+        currentStock,
         createdBy: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
+      if (movId) {
+        payload.lastTxId = movId;
+      }
       if (mat.unitRate !== undefined && Number.isFinite(mat.unitRate) && mat.unitRate >= 0) {
         payload.unitRate = roundQty(mat.unitRate);
       }
-      await setDoc(matRef, payload);
+      tx.set(matRef, payload);
+      if (movId) {
+        tx.set(doc(db, 'stockMovements', movId), {
+          transactionDate: todayISO(),
+          materialId: matId,
+          materialCode: clampStr(mat.materialCode, SCHEMA_LIMITS.CODE_MAX),
+          materialDescription: clampStr(mat.description, SCHEMA_LIMITS.DESC_MAX),
+          uom: clampStr(mat.uom, SCHEMA_LIMITS.UOM_MAX),
+          movementType: 'opening',
+          quantityDelta: currentStock,
+          previousStock: 0,
+          newStock: currentStock,
+          storageLocation,
+          remarks: 'Restored from JSON backup',
+          performedByUid: user.uid,
+          performedByEmail: clampStr(user.email || '', SCHEMA_LIMITS.EMAIL_MAX),
+          createdAt: serverTimestamp(),
+        });
+      }
       counts.materials += 1;
-    }
+    });
   }
 
   for (const eqv of bundle.equipmentVehicles || []) {

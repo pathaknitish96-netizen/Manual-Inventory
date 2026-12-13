@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeftRight,
   Droplets,
+  Eye,
   Fuel,
   PlusCircle,
 } from 'lucide-react';
@@ -16,6 +17,8 @@ import {
 } from '../lib/dateFilter';
 import { issueDieselAtomic, recordDieselStockEntry } from '../services/inventoryService';
 import {
+  isAdminOrAboveRole,
+  isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type DateFilterState,
   type DieselIssue,
@@ -47,6 +50,8 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   role,
   onNotify,
 }) => {
+  const isAdmin = isAdminOrAboveRole(role);
+  const canIssue = isOperatorOrAboveRole(role);
   // Diesel Issue form state
   const [issueDate, setIssueDate] = useState(todayISO());
   const [selectedMappingId, setSelectedMappingId] = useState('');
@@ -246,7 +251,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           </p>
         </div>
 
-        {role === 'admin' && (
+        {isAdmin && (
           <button
             type="button"
             onClick={() => {
@@ -295,7 +300,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         </div>
       </div>
 
-      {showStockForm && role === 'admin' && (
+      {showStockForm && isAdmin && (
         <form
           onSubmit={handleStockEntrySubmit}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
@@ -387,10 +392,18 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
       )}
 
       {/* Diesel Issue Form */}
-      <form
-        onSubmit={handleIssueSubmit}
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
-      >
+      {!canIssue ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-700 flex items-center gap-2.5">
+          <Eye className="w-4 h-4 text-blue-700 shrink-0" />
+          <span>
+            You have <strong>View Only</strong> access. You can inspect Diesel Tank balances and registers below, while issuing diesel requires Store Operator or Administrator permissions.
+          </span>
+        </div>
+      ) : (
+        <form
+          onSubmit={handleIssueSubmit}
+          className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+        >
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
           <div className="flex items-center gap-2">
             <Fuel className="w-5 h-5 text-blue-700" />
@@ -533,6 +546,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           </button>
         </div>
       </form>
+      )}
 
       {/* Diesel History */}
       <div className="space-y-3">

@@ -46,17 +46,21 @@ import {
   testConnection,
 } from './lib/firebase';
 import { ensureUserProfile } from './services/inventoryService';
-import type {
-  AppTab,
-  DieselIssue,
-  DieselLedger,
-  DieselStockEntry,
-  Employee,
-  EquipmentVehicleMapping,
-  Material,
-  MaterialIssue,
-  StockMovement,
-  UserProfile,
+import {
+  formatRoleLabel,
+  isAdminOrAboveRole,
+  isOperatorOrAboveRole,
+  type AppTab,
+  type DieselIssue,
+  type DieselLedger,
+  type DieselStockEntry,
+  type Employee,
+  type EquipmentVehicleMapping,
+  type Material,
+  type MaterialIssue,
+  type StockMovement,
+  type UserProfile,
+  type UserRole,
 } from './types/inventory';
 
 const NAV_ITEMS: {
@@ -154,11 +158,19 @@ function AppShell() {
     return unsub;
   }, [loadProfile]);
 
-  const isBootstrappedAdmin =
+  const isBootstrappedMasterAdmin =
     !!user?.emailVerified &&
     user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-  const effectiveRole = isBootstrappedAdmin ? 'admin' : profile?.role || 'operator';
-  const canReadStore = authReady && !!user && !!profile && profile.active;
+  const effectiveRole: UserRole = isBootstrappedMasterAdmin
+    ? 'master_admin'
+    : profile?.role || 'pending';
+  const isAdmin = isAdminOrAboveRole(effectiveRole);
+  const canIssue = isOperatorOrAboveRole(effectiveRole);
+  const canReadStore =
+    authReady &&
+    !!user &&
+    !!profile &&
+    (isBootstrappedMasterAdmin || (profile.active && effectiveRole !== 'pending'));
 
   // Live Firestore subscriptions gated on auth readiness and active staff profile
   useEffect(() => {
@@ -262,7 +274,7 @@ function AppShell() {
 
   // Admin-only Users list subscription
   useEffect(() => {
-    if (!canReadStore || effectiveRole !== 'admin') {
+    if (!canReadStore || !isAdmin) {
       setUsersList([]);
       return;
     }
@@ -274,9 +286,9 @@ function AppShell() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'users')
     );
     return unsubUsers;
-  }, [canReadStore, effectiveRole]);
+  }, [canReadStore, isAdmin]);
 
-  if (!isFirebaseConfigured || !authReady || !user || !profile || !profile.active) {
+  if (!isFirebaseConfigured || !authReady || !user || !profile || !canReadStore) {
     return (
       <>
         <AuthGate
@@ -293,7 +305,7 @@ function AppShell() {
   }
 
   const visibleNav = NAV_ITEMS.filter(
-    (item) => !item.adminOnly || effectiveRole === 'admin'
+    (item) => !item.adminOnly || isAdmin
   );
 
   const navigate = (tab: AppTab) => {
@@ -306,7 +318,7 @@ function AppShell() {
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-white border-r border-slate-200 z-30">
         <div className="h-16 px-5 border-b border-slate-200 flex items-center gap-3">
-          <img src="/icon.svg" alt="Manual Inventory" className="w-8 h-8 rounded-lg shrink-0" />
+          <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-8 h-8 rounded-lg shrink-0" />
           <span className="font-display text-base font-bold text-slate-900 whitespace-nowrap truncate">
             Manual Inventory
           </span>
@@ -342,7 +354,7 @@ function AppShell() {
                 {profile.displayName}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                {effectiveRole === 'admin' ? 'Admin' : 'Store Operator'} · {profile.email}
+                {formatRoleLabel(effectiveRole)} · {profile.email}
               </p>
             </div>
             <button
@@ -360,7 +372,7 @@ function AppShell() {
       {/* Mobile Top Bar (compact 52px to obey <=15% sticky height cap) */}
       <header className="md:hidden sticky top-0 z-30 h-[52px] bg-white border-b border-slate-200 px-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <img src="/icon.svg" alt="Manual Inventory" className="w-7 h-7 rounded-lg shrink-0" />
+          <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-7 h-7 rounded-lg shrink-0" />
           <span className="font-display text-sm font-bold text-slate-900 truncate whitespace-nowrap">
             Manual Inventory
           </span>
@@ -420,7 +432,7 @@ function AppShell() {
               <div>
                 <p className="text-xs font-semibold text-slate-900 truncate">{profile.displayName}</p>
                 <p className="text-xs text-slate-500 truncate">
-                  {effectiveRole === 'admin' ? 'Admin' : 'Store Operator'} · {profile.email}
+                  {formatRoleLabel(effectiveRole)} · {profile.email}
                 </p>
               </div>
               <button
@@ -445,22 +457,24 @@ function AppShell() {
           </span>
 
           <div className="flex items-center gap-4 text-xs text-slate-500 whitespace-nowrap">
-            <span>{effectiveRole === 'admin' ? 'Admin Access' : 'Store Operator'}</span>
+            <span>{formatRoleLabel(effectiveRole)}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">
               Diesel: <strong className="text-slate-900">{dieselLedger?.availableBalance ?? 0} L</strong>
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate('material-issue')}
-              className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-            >
-              Quick Material Issue
-            </button>
-          </div>
+          {canIssue && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigate('material-issue')}
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                Quick Material Issue
+              </button>
+            </div>
+          )}
         </header>
 
         {/* Global Notification Toast */}
@@ -503,6 +517,7 @@ function AppShell() {
               dieselLedger={dieselLedger}
               employees={employees}
               mappings={mappings}
+              role={effectiveRole}
               onNavigate={navigate}
             />
           )}
@@ -513,6 +528,7 @@ function AppShell() {
               materials={materials}
               materialIssues={materialIssues}
               user={user}
+              role={effectiveRole}
               onNotify={notify}
             />
           )}
@@ -583,10 +599,11 @@ function AppShell() {
             />
           )}
 
-          {activeTab === 'users' && effectiveRole === 'admin' && (
+          {activeTab === 'users' && isAdmin && (
             <UserManagement
               users={usersList}
               currentUid={user.uid}
+              currentRole={effectiveRole}
               onNotify={notify}
             />
           )}

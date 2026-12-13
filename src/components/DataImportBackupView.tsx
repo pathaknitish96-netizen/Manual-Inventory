@@ -22,16 +22,18 @@ import {
   type MaterialMasterImportRow,
   type MaterialStockImportRow,
 } from '../services/inventoryService';
-import type {
-  DieselIssue,
-  DieselLedger,
-  DieselStockEntry,
-  Employee,
-  EquipmentVehicleMapping,
-  Material,
-  MaterialIssue,
-  StockMovement,
-  UserRole,
+import {
+  formatRoleLabel,
+  isAdminOrAboveRole,
+  type DieselIssue,
+  type DieselLedger,
+  type DieselStockEntry,
+  type Employee,
+  type EquipmentVehicleMapping,
+  type Material,
+  type MaterialIssue,
+  type StockMovement,
+  type UserRole,
 } from '../types/inventory';
 
 interface DataImportBackupViewProps {
@@ -94,6 +96,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
   role,
   onNotify,
 }) => {
+  const isAdmin = isAdminOrAboveRole(role);
   const existingMaterialMap = useMemo(() => {
     const map = new Map<string, Material>();
     for (const m of materials) {
@@ -230,7 +233,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
   };
 
   const handleConfirmMasterImport = async () => {
-    if (role !== 'admin' || importingMaster) return;
+    if (!isAdmin || importingMaster) return;
     const validRows: MaterialMasterImportRow[] = masterPreview
       .filter((r) => r.status === 'new' || r.status === 'existing')
       .map((r) => ({
@@ -347,7 +350,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
   };
 
   const handleConfirmStockImport = async () => {
-    if (role !== 'admin' || importingStock) return;
+    if (!isAdmin || importingStock) return;
     const validRows: MaterialStockImportRow[] = stockPreview
       .filter((r) => r.status === 'ready' || r.status === 'overwrite')
       .map((r) => ({
@@ -413,7 +416,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
 
   const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || role !== 'admin' || restoringBackup) return;
+    if (!file || !isAdmin || restoringBackup) return;
     setRestoringBackup(true);
     try {
       const text = await file.text();
@@ -446,11 +449,11 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
         </p>
       </div>
 
-      {role !== 'admin' && (
+      {!isAdmin && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 flex items-start gap-2.5">
           <ShieldAlert className="w-5 h-5 shrink-0 text-amber-700 mt-0.5" />
           <span>
-            You are signed in as a <strong>Store Operator</strong>. Bulk Excel uploads and JSON restore require <strong>Admin</strong> permissions. You can still download a JSON backup snapshot below.
+            You are signed in with <strong>{formatRoleLabel(role)}</strong> access. Bulk Excel uploads and JSON restore require <strong>Administrator</strong> permissions. You can still download a JSON backup snapshot below.
           </span>
         </div>
       )}
@@ -480,13 +483,19 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-          <label className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white cursor-pointer transition-colors">
+          <label
+            className={`min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-white transition-colors ${
+              isAdmin
+                ? 'bg-blue-700 hover:bg-blue-800 cursor-pointer'
+                : 'bg-slate-300 text-slate-500 cursor-not-allowed'
+            }`}
+          >
             <Upload className="w-4 h-4" />
             <span>Select Excel / CSV File</span>
             <input
               type="file"
               accept=".xlsx,.xls,.csv"
-              disabled={role !== 'admin'}
+              disabled={!isAdmin}
               onChange={handleMasterFile}
               className="hidden"
             />
@@ -514,7 +523,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
               </span>
               <button
                 type="button"
-                disabled={role !== 'admin' || importingMaster}
+                disabled={!isAdmin || importingMaster}
                 onClick={handleConfirmMasterImport}
                 className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-semibold"
               >
@@ -600,13 +609,19 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
           </div>
 
           <div className="pt-4">
-            <label className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white cursor-pointer transition-colors">
+            <label
+              className={`min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-white transition-colors ${
+                isAdmin
+                  ? 'bg-blue-700 hover:bg-blue-800 cursor-pointer'
+                  : 'bg-slate-300 text-slate-500 cursor-not-allowed'
+              }`}
+            >
               <Upload className="w-4 h-4" />
               <span>Select Stock Excel / CSV</span>
               <input
                 type="file"
                 accept=".xlsx,.xls,.csv"
-                disabled={role !== 'admin'}
+                disabled={!isAdmin}
                 onChange={handleStockFile}
                 className="hidden"
               />
@@ -634,7 +649,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
               </span>
               <button
                 type="button"
-                disabled={role !== 'admin' || importingStock}
+                disabled={!isAdmin || importingStock}
                 onClick={handleConfirmStockImport}
                 className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-semibold"
               >
@@ -708,7 +723,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
             <span>Download Full JSON Backup</span>
           </button>
 
-          {role === 'admin' && (
+          {isAdmin && (
             <label className="min-h-[44px] inline-flex items-center gap-2 rounded-lg bg-slate-900 hover:bg-slate-800 px-4 py-2 text-sm font-medium text-white cursor-pointer transition-colors">
               <Upload className="w-4 h-4" />
               <span>{restoringBackup ? 'Restoring...' : 'Restore Masters from JSON'}</span>

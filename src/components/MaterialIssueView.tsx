@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, ClipboardCheck } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ClipboardCheck, Eye } from 'lucide-react';
 import {
   createDefaultDateFilter,
   formatQty,
@@ -10,11 +10,13 @@ import {
 } from '../lib/dateFilter';
 import { issueMaterialAtomic } from '../services/inventoryService';
 import {
+  isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type DateFilterState,
   type Employee,
   type Material,
   type MaterialIssue,
+  type UserRole,
 } from '../types/inventory';
 import { DateFilterBar } from './DateFilterBar';
 import { SearchableSelect, type SelectOption } from './SearchableSelect';
@@ -24,6 +26,7 @@ interface MaterialIssueViewProps {
   materials: Material[];
   materialIssues: MaterialIssue[];
   user: User;
+  role: UserRole;
   onNotify: (msg: { type: 'success' | 'error'; text: string }) => void;
 }
 
@@ -32,8 +35,10 @@ export const MaterialIssueView: React.FC<MaterialIssueViewProps> = ({
   materials,
   materialIssues,
   user,
+  role,
   onNotify,
 }) => {
+  const canIssue = isOperatorOrAboveRole(role);
   const [transactionDate, setTransactionDate] = useState(todayISO());
   const [employeeId, setEmployeeId] = useState('');
   const [materialId, setMaterialId] = useState('');
@@ -164,10 +169,18 @@ export const MaterialIssueView: React.FC<MaterialIssueViewProps> = ({
         </p>
       </div>
 
-      <form
-        onSubmit={handleSubmit}
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
-      >
+      {!canIssue ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-700 flex items-center gap-2.5">
+          <Eye className="w-4 h-4 text-blue-700 shrink-0" />
+          <span>
+            You have <strong>View Only</strong> access. You can inspect the Material Issue Register below, while issuing materials requires Store Operator or Administrator permissions.
+          </span>
+        </div>
+      ) : (
+        <form
+          onSubmit={handleSubmit}
+          className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+        >
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <div>
             <label htmlFor="mi-date" className="block text-sm font-medium text-slate-700 mb-1.5">
@@ -326,6 +339,7 @@ export const MaterialIssueView: React.FC<MaterialIssueViewProps> = ({
           </button>
         </div>
       </form>
+      )}
 
       <div className="space-y-3">
         <div className="flex items-center justify-between">

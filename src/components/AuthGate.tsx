@@ -1,6 +1,6 @@
 import React from 'react';
 import { signInWithPopup, signOut } from 'firebase/auth';
-import { AlertCircle, LogIn, LogOut, ShieldCheck, Wrench } from 'lucide-react';
+import { AlertCircle, Clock, LogIn, LogOut, RefreshCw, ShieldCheck, Wrench } from 'lucide-react';
 import { auth, googleProvider, isFirebaseConfigured } from '../lib/firebase';
 import type { UserProfile } from '../types/inventory';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -56,7 +56,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6">
         <div className="w-14 h-14 rounded-2xl bg-blue-700 flex items-center justify-center shadow-sm mb-4">
-          <img src="/icon.svg" alt="Manual Inventory" className="w-10 h-10" />
+          <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-10 h-10" />
         </div>
         <h1 className="text-lg font-bold text-slate-900">Manual Inventory</h1>
         <p className="text-sm text-slate-500 mt-1">Connecting to EPC Site Store database...</p>
@@ -64,23 +64,50 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     );
   }
 
-  if (userEmail && profile && !profile.active) {
+  if (userEmail && profile && (profile.role === 'pending' || !profile.active)) {
+    const isPending = profile.role === 'pending';
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 shadow-sm text-center">
-          <AlertCircle className="w-10 h-10 text-red-600 mx-auto mb-3" />
-          <h2 className="text-lg font-semibold text-slate-900">Account Deactivated</h2>
-          <p className="text-sm text-slate-600 mt-2">
-            Your access for <strong>{userEmail}</strong> has been disabled by a Site Store Administrator.
+          {isPending ? (
+            <Clock className="w-10 h-10 text-amber-600 mx-auto mb-3" />
+          ) : (
+            <AlertCircle className="w-10 h-10 text-red-600 mx-auto mb-3" />
+          )}
+          <h2 className="text-lg font-semibold text-slate-900">
+            {isPending ? 'Pending Administrator Approval' : 'Account Deactivated'}
+          </h2>
+          <p className="text-sm text-slate-600 mt-2 leading-relaxed">
+            {isPending ? (
+              <>
+                Your account <strong>{userEmail}</strong> is registered and awaiting activation by a Site Store Administrator before inventory access is granted.
+              </>
+            ) : (
+              <>
+                Your access for <strong>{userEmail}</strong> has been disabled by a Site Store Administrator.
+              </>
+            )}
           </p>
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            className="mt-5 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
-          >
-            <LogOut className="w-4 h-4" />
-            Sign Out
-          </button>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            {isPending && (
+              <button
+                type="button"
+                onClick={onRetryProfile}
+                className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800 transition-colors"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Check Approval Status
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign Out
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -103,7 +130,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm">
         <div className="flex items-center justify-between gap-3 mb-6">
           <div className="flex items-center gap-3">
-            <img src="/icon.svg" alt="Manual Inventory" className="w-11 h-11 rounded-xl shrink-0" />
+            <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-11 h-11 rounded-xl shrink-0" />
             <div>
               <h1 className="text-xl font-bold text-slate-900">Manual Inventory</h1>
               <p className="text-xs text-slate-500">EPC Site Store Management</p>
@@ -156,7 +183,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <div className="flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
               <span>
-                <strong className="text-slate-700">Role-Based Access:</strong> Store Operators handle daily material &amp; diesel issues; Admins manage stock adjustments, bulk uploads, and deletions.
+                <strong className="text-slate-700">Approval &amp; Role Access:</strong> New sign-ins require Administrator approval before store access is unlocked. Roles include Master Admin, Administrator, Store Operator, and View Only.
               </span>
             </div>
           </div>

@@ -23,7 +23,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "operator"]
+          "enum": ["master_admin", "admin", "operator", "viewer", "pending"]
         },
         "active": {
           "type": "boolean"
@@ -114,6 +114,12 @@
         },
         "currentStock": {
           "type": "number"
+        },
+        "lastTxId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "createdBy": {
           "type": "string",
@@ -369,6 +375,12 @@
         },
         "availableBalance": {
           "type": "number"
+        },
+        "lastTxId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "updatedBy": {
           "type": "string",
