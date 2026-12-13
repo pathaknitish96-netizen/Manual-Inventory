@@ -29,16 +29,17 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Java 17 (Temurin)
+      - name: Setup Java 25 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '25'
 
-      - name: Verify Java 17 installation
+      - name: Verify Java 25 installation
         run: |
           java -version
           echo "JAVA_HOME=${JAVA_HOME}"
+          java -version 2>&1 | grep -Eq 'version "25(\.|")'
 
       - name: Install dependencies
         run: |
