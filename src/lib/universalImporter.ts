@@ -5,10 +5,12 @@ import type {
   EquipmentVehicleMapping,
   Material,
 } from '../types/inventory';
+import type { SavedImportTemplate } from './importTemplatesStore';
 
 export type ImportModule =
   | 'material_master'
   | 'material_stock'
+  | 'diesel'
   | 'employees'
   | 'equipment_vehicles';
 
@@ -26,7 +28,11 @@ export type TargetFieldKey =
   | 'employeeName'
   | 'department'
   | 'equipmentNumber'
-  | 'vehicleNumber';
+  | 'vehicleNumber'
+  | 'dieselEntryKind'
+  | 'dieselLitres'
+  | 'meterReading'
+  | 'supplierOrRef';
 
 export type MappingConfidence = 'high' | 'medium' | 'uncertain' | 'custom';
 
@@ -162,6 +168,79 @@ export const IMPORT_MODULE_CONFIGS: Record<ImportModule, ModuleConfig> = {
       },
     ],
   },
+  diesel: {
+    id: 'diesel',
+    label: 'Diesel Log & Stock',
+    shortLabel: 'Diesel',
+    description:
+      'Import Diesel Issues (Equipment / Vehicle) or Diesel Tank Receipts / Opening / Adjustments using saved custom templates or dynamic mapping. Prevents negative diesel balance.',
+    fields: [
+      {
+        key: 'transactionDate',
+        label: 'Date',
+        required: false,
+        dataType: 'date',
+        allowMultiColumn: false,
+        hint: 'Issue or receipt date (YYYY-MM-DD, DD/MM/YYYY, or Excel date) / दिनांक',
+      },
+      {
+        key: 'dieselEntryKind',
+        label: 'Entry Type (Issue / Add / Open / Adj)',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: false,
+        hint: 'Issue, Addition, Opening, or Adjustment (used in Auto-detect mode)',
+      },
+      {
+        key: 'dieselLitres',
+        label: 'Diesel Quantity (Litres)',
+        required: true,
+        dataType: 'number',
+        allowMultiColumn: true,
+        hint: 'Quantity in Litres / डीजल मात्रा (लीटर)',
+      },
+      {
+        key: 'equipmentNumber',
+        label: 'Equipment Number',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: false,
+        hint: 'Required for Diesel Issue rows (auto-matches 1-to-1 Vehicle)',
+      },
+      {
+        key: 'vehicleNumber',
+        label: 'Vehicle Number',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: false,
+        hint: 'Required for Diesel Issue rows if Equipment No. is blank',
+      },
+      {
+        key: 'meterReading',
+        label: 'HMR / KM Reading',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: false,
+        hint: 'Hour meter or odometer reading / मीटर रीडिंग',
+      },
+      {
+        key: 'supplierOrRef',
+        label: 'Tanker / Invoice Ref',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: true,
+        hint: 'Tanker / Slip / Invoice ref (for Tank Stock) / चालान नंबर',
+      },
+      {
+        key: 'remarks',
+        label: 'Remarks',
+        required: false,
+        dataType: 'text',
+        allowMultiColumn: true,
+        hint: 'Operator note, dip reading, or work site / टिप्पणी',
+      },
+    ],
+  },
   employees: {
     id: 'employees',
     label: 'Employees',
@@ -255,6 +334,16 @@ export type PreviewRowStatus =
   | 'missing-master'
   | 'invalid';
 
+export type DieselResolvedKind = 'issue' | 'opening' | 'addition' | 'adjustment';
+
+export interface EvaluatedDieselMeta {
+  entryKind: DieselResolvedKind;
+  mappingId?: string;
+  equipmentNumber?: string;
+  vehicleNumber?: string;
+  projectedBalanceAfter?: number;
+}
+
 export interface EvaluatedImportRow {
   excelRowNumber: number; // 1-based row number in Excel sheet
   compositeKey: string;
@@ -262,7 +351,7 @@ export interface EvaluatedImportRow {
   targetDocId?: string;
   cellsByCol: Record<number, string>;
   values: Partial<Record<Exclude<TargetFieldKey, '__custom__'>, string>>;
-  numericValues: Partial<Record<'openingStock' | 'unitRate', number>>;
+  numericValues: Partial<Record<'openingStock' | 'unitRate' | 'dieselLitres', number>>;
   dateValue?: string;
   customFields: Record<string, string>;
   status: PreviewRowStatus;
@@ -270,6 +359,7 @@ export interface EvaluatedImportRow {
   errors: string[];
   actionNote: string;
   existingSummary?: string;
+  dieselMeta?: EvaluatedDieselMeta;
 }
 
 export interface MaterialLookupMatch {
@@ -801,6 +891,79 @@ const ALL_HEADER_SYNONYMS: Record<
     ],
     partial: ['vehicle', 'reg no', 'registration', 'truck', 'वाहन', 'गाड़ी', 'व्हीकल'],
   },
+  dieselEntryKind: {
+    exact: [
+      'entry type',
+      'type',
+      'txn type',
+      'transaction type',
+      'diesel type',
+      'movement type',
+      'mode',
+      'प्रकार',
+      'एंट्री प्रकार',
+    ],
+    partial: ['entry type', 'txn type', 'transaction type', 'movement type', 'प्रकार'],
+  },
+  dieselLitres: {
+    exact: [
+      'diesel qty',
+      'diesel qty l',
+      'diesel quantity',
+      'diesel litres',
+      'diesel liters',
+      'fuel qty',
+      'fuel quantity',
+      'litres',
+      'liters',
+      'ltr',
+      'ltrs',
+      'qty l',
+      'quantity l',
+      'qty',
+      'quantity',
+      'डीजल मात्रा',
+      'डीजल लीटर',
+      'मात्रा',
+      'लीटर',
+    ],
+    partial: ['diesel', 'fuel', 'litre', 'liter', 'ltr', 'डीजल', 'लीटर'],
+  },
+  meterReading: {
+    exact: [
+      'hmr',
+      'km',
+      'hmr km',
+      'meter reading',
+      'hour meter',
+      'odometer',
+      'hours',
+      'reading',
+      'मीटर रीडिंग',
+      'घंटे',
+      'किमी',
+    ],
+    partial: ['hmr', 'meter', 'odometer', 'reading', 'मीटर'],
+  },
+  supplierOrRef: {
+    exact: [
+      'tanker ref',
+      'tanker invoice ref',
+      'invoice ref',
+      'invoice no',
+      'challan no',
+      'bill no',
+      'supplier',
+      'vendor',
+      'slip no',
+      'receipt no',
+      'चालान नंबर',
+      'बिल नंबर',
+      'टैंकर',
+      'सप्लायर',
+    ],
+    partial: ['tanker', 'invoice', 'challan', 'supplier', 'vendor', 'slip', 'चालान'],
+  },
 };
 
 function getAllKeywordList(): string[] {
@@ -954,6 +1117,13 @@ function guessFieldFromSamples(
   // Check Numbers
   const numMatches = samples.filter((s) => parseFlexibleNumber(s).value !== null).length;
   if (numMatches / samples.length >= 0.75) {
+    if (allowedKeys.has('dieselLitres')) {
+      return {
+        field: 'dieselLitres',
+        confidence: 'uncertain',
+        reason: 'Numeric values detected (Litres)',
+      };
+    }
     if (allowedKeys.has('openingStock')) {
       return {
         field: 'openingStock',
@@ -1102,15 +1272,22 @@ export function detectColumnsAndAutoMap(
 export function resolveMaterialLookup(
   materialCode: string,
   storageLocation: string,
-  existingMaterials: Material[]
+  existingMaterials: Material[],
+  ownerUid?: string
 ): MaterialLookupMatch {
   const codeKey = normalizeCodeKey(materialCode);
   const cleanLoc = storageLocation.trim();
   const locKey = cleanLoc ? normalizeCodeKey(cleanLoc) : '';
   const compositeKey = `${codeKey}::${locKey}`;
+  const idPrefix = ownerUid ? `${ownerUid}__` : '';
+  const defaultId = `${idPrefix}MAT_${codeKey}`.slice(0, 128);
+
+  const scopedMaterials = ownerUid
+    ? existingMaterials.filter((m) => m.ownerUid === ownerUid)
+    : existingMaterials;
 
   // 1. Exact composite match (Material Code + Storage Location)
-  const exact = existingMaterials.find(
+  const exact = scopedMaterials.find(
     (m) =>
       normalizeCodeKey(m.materialCode) === codeKey &&
       (m.storageLocation.trim()
@@ -1121,14 +1298,14 @@ export function resolveMaterialLookup(
     return {
       matched: exact,
       targetDocId: exact.id,
-      isCompositeVariant: exact.id !== `MAT_${codeKey}`.slice(0, 128),
+      isCompositeVariant: exact.id !== defaultId && exact.id !== `MAT_${codeKey}`.slice(0, 128),
       compositeKey,
     };
   }
 
   // 2. If incoming row specifies a storageLocation, match an existing material with blank location
   if (locKey) {
-    const blankLocMatch = existingMaterials.find(
+    const blankLocMatch = scopedMaterials.find(
       (m) =>
         normalizeCodeKey(m.materialCode) === codeKey &&
         m.storageLocation.trim() === ''
@@ -1143,7 +1320,7 @@ export function resolveMaterialLookup(
     }
   } else {
     // Incoming row has blank location: match single existing item with same code if only one exists
-    const sameCodeMatches = existingMaterials.filter(
+    const sameCodeMatches = scopedMaterials.filter(
       (m) => normalizeCodeKey(m.materialCode) === codeKey
     );
     if (sameCodeMatches.length === 1) {
@@ -1157,13 +1334,12 @@ export function resolveMaterialLookup(
   }
 
   // 3. New material (or new location variant for an existing material code)
-  const defaultId = `MAT_${codeKey}`.slice(0, 128);
-  const defaultOccupiedByOtherLoc = existingMaterials.some(
+  const defaultOccupiedByOtherLoc = scopedMaterials.some(
     (m) => m.id === defaultId
   );
 
   if (defaultOccupiedByOtherLoc && locKey) {
-    const compositeId = `MAT_${codeKey}__${locKey}`.slice(0, 128);
+    const compositeId = `${idPrefix}MAT_${codeKey}__${locKey}`.slice(0, 128);
     return {
       matched: null,
       targetDocId: compositeId,
@@ -1180,6 +1356,46 @@ export function resolveMaterialLookup(
   };
 }
 
+export function applySavedTemplateToColumns(
+  detected: DetectedColumn[],
+  template: SavedImportTemplate,
+  headerMode: 'row' | 'none'
+): DetectedColumn[] {
+  const byHeader = new Map<string, TargetFieldKey>();
+  const byColIndex = new Map<number, TargetFieldKey>();
+
+  for (const rule of template.columns) {
+    byColIndex.set(rule.colIndex, rule.mappedTo);
+    const normHeader = normalizeUnicodeHeader(rule.headerText);
+    if (normHeader && !/^column [a-z]+$/.test(normHeader)) {
+      byHeader.set(normHeader, rule.mappedTo);
+    }
+  }
+
+  return detected.map((col) => {
+    const normColHeader = normalizeUnicodeHeader(col.headerText);
+    const headerMatch =
+      headerMode === 'row' &&
+      normColHeader &&
+      !/^column [a-z]+$/.test(normColHeader)
+        ? byHeader.get(normColHeader)
+        : undefined;
+    const matchedTarget =
+      headerMatch !== undefined ? headerMatch : byColIndex.get(col.colIndex);
+
+    if (matchedTarget === undefined) {
+      return col;
+    }
+
+    return {
+      ...col,
+      mappedTo: matchedTarget,
+      confidence: matchedTarget === '__custom__' ? 'custom' : 'high',
+      matchReason: `Saved Template: ${template.name}`,
+    };
+  });
+}
+
 export interface EvaluationOptions {
   module: ImportModule;
   headerMode: 'row' | 'none';
@@ -1188,15 +1404,54 @@ export interface EvaluationOptions {
   defaultDepartment: string;
   defaultStockDate: string;
   stockMode: 'opening' | 'addition';
+  dieselImportMode?: 'auto' | 'issue' | 'addition' | 'opening' | 'adjustment';
   overwriteExistingStock: boolean;
   updateExistingMasters: boolean;
   appendCustomToText: boolean;
+  ownerUid?: string;
 }
 
 export interface EvaluationResult {
   rows: EvaluatedImportRow[];
   blankRowsSkipped: number;
   missingRequiredMappings: string[];
+}
+
+function resolveDieselEntryKind(
+  mode: EvaluationOptions['dieselImportMode'],
+  rawKind: string,
+  hasAssetIdentifier: boolean
+): { kind: DieselResolvedKind; warning?: string } {
+  if (mode && mode !== 'auto') {
+    return { kind: mode };
+  }
+  const norm = normalizeUnicodeHeader(rawKind);
+  if (norm) {
+    if (/\b(open|opening|init|initial)\b|प्रारंभ|ओपनिंग/.test(norm)) {
+      return { kind: 'opening' };
+    }
+    if (/\b(add|addition|receipt|in|purchase|tanker|refill|topup)\b|जमा|खरीद/.test(norm)) {
+      return { kind: 'addition' };
+    }
+    if (/\b(adj|adjust|adjustment|corr|correction|reconcil|diff)\b|सुधार/.test(norm)) {
+      return { kind: 'adjustment' };
+    }
+    if (/\b(issue|issued|dispense|out|consum|fueling)\b|निर्गम/.test(norm)) {
+      return { kind: 'issue' };
+    }
+  }
+  if (hasAssetIdentifier) {
+    return {
+      kind: 'issue',
+      warning: rawKind ? `Unrecognized Entry Type "${rawKind}" — treated as Diesel Issue` : undefined,
+    };
+  }
+  return {
+    kind: 'addition',
+    warning: rawKind
+      ? `Unrecognized Entry Type "${rawKind}" — treated as Fuel Addition`
+      : 'No Entry Type or Equipment/Vehicle — treated as Fuel Addition',
+  };
 }
 
 export function evaluateDynamicImport(
@@ -1207,6 +1462,8 @@ export function evaluateDynamicImport(
     materials: Material[];
     employees: Employee[];
     mappings: EquipmentVehicleMapping[];
+    currentDieselBalance?: number;
+    currentDieselOpening?: number;
   }
 ): EvaluationResult {
   const dataStart = options.headerMode === 'row' ? options.headerRowIndex + 1 : 0;
@@ -1223,23 +1480,43 @@ export function evaluateDynamicImport(
     if (spec.key === 'department' && options.defaultDepartment.trim()) continue;
     missingRequiredMappings.push(spec.label);
   }
+  if (
+    options.module === 'diesel' &&
+    options.dieselImportMode === 'issue' &&
+    !mappedSet.has('equipmentNumber') &&
+    !mappedSet.has('vehicleNumber')
+  ) {
+    missingRequiredMappings.push('Equipment Number or Vehicle Number');
+  }
 
-  // Build existing lookup indexes
+  // Build existing lookup indexes (scoped to target ownerUid when provided)
+  const targetOwner = options.ownerUid;
+  const scopedEmployees = targetOwner
+    ? existing.employees.filter((e) => e.ownerUid === targetOwner)
+    : existing.employees;
+  const scopedMappings = targetOwner
+    ? existing.mappings.filter((m) => m.ownerUid === targetOwner)
+    : existing.mappings;
+
   const existingEmpByKey = new Map<string, Employee>();
-  for (const emp of existing.employees) {
+  for (const emp of scopedEmployees) {
     existingEmpByKey.set(emp.employeeKey || normalizeCodeKey(emp.employeeCode), emp);
   }
 
   const existingEqByKey = new Map<string, EquipmentVehicleMapping>();
   const existingVehByKey = new Map<string, EquipmentVehicleMapping>();
-  for (const m of existing.mappings) {
+  for (const m of scopedMappings) {
     existingEqByKey.set(m.equipmentKey || normalizeCodeKey(m.equipmentNumber), m);
     existingVehByKey.set(m.vehicleKey || normalizeCodeKey(m.vehicleNumber), m);
   }
 
   const seenCompositeKeys = new Set<string>();
   const seenSecondaryKeys = new Set<string>(); // e.g., vehicleKey in equipment_vehicles
-  const workingMaterials = [...existing.materials];
+  const workingMaterials = targetOwner
+    ? existing.materials.filter((m) => m.ownerUid === targetOwner)
+    : [...existing.materials];
+  let simDieselBalance = roundQty(existing.currentDieselBalance ?? 0);
+  let simDieselOpening = roundQty(existing.currentDieselOpening ?? 0);
   const rows: EvaluatedImportRow[] = [];
   let blankRowsSkipped = 0;
 
@@ -1291,7 +1568,7 @@ export function evaluateDynamicImport(
     }
 
     const values: Partial<Record<Exclude<TargetFieldKey, '__custom__'>, string>> = {};
-    const numericValues: Partial<Record<'openingStock' | 'unitRate', number>> = {};
+    const numericValues: Partial<Record<'openingStock' | 'unitRate' | 'dieselLitres', number>> = {};
 
     // Combine text & numeric fields
     for (const spec of config.fields) {
@@ -1317,10 +1594,14 @@ export function evaluateDynamicImport(
             if (parts.length > 1) {
               warnings.push(`${spec.label}: summed ${parts.length} mapped columns (${sum})`);
             }
-            if (sum < 0) {
+            if (sum < 0 && spec.key !== 'dieselLitres') {
               errors.push(`${spec.label} cannot be negative (${sum}).`);
             }
-            if (spec.key === 'openingStock' || spec.key === 'unitRate') {
+            if (
+              spec.key === 'openingStock' ||
+              spec.key === 'unitRate' ||
+              spec.key === 'dieselLitres'
+            ) {
               numericValues[spec.key] = sum;
               values[spec.key] = String(sum);
             }
@@ -1348,7 +1629,7 @@ export function evaluateDynamicImport(
         values.description = values.description
           ? `${values.description} | ${customSummary}`
           : customSummary;
-      } else if (options.module === 'material_stock') {
+      } else if (options.module === 'material_stock' || options.module === 'diesel') {
         values.remarks = values.remarks
           ? `${values.remarks} | ${customSummary}`
           : customSummary;
@@ -1362,6 +1643,7 @@ export function evaluateDynamicImport(
     let actionNote = '';
     let existingSummary: string | undefined;
     let dateValue: string | undefined;
+    let dieselMeta: EvaluatedDieselMeta | undefined;
 
     if (options.module === 'material_master') {
       const code = values.materialCode || '';
@@ -1376,7 +1658,7 @@ export function evaluateDynamicImport(
 
       compositeKeyLabel = `${code || '(Missing Code)'} + ${loc || '(Default / No Location)'}`;
       const match = code
-        ? resolveMaterialLookup(code, loc, workingMaterials)
+        ? resolveMaterialLookup(code, loc, workingMaterials, options.ownerUid)
         : null;
       if (match) {
         compositeKey = match.compositeKey;
@@ -1420,6 +1702,7 @@ export function evaluateDynamicImport(
             storageLocation: loc,
             openingStock: initQty,
             currentStock: initQty,
+            ownerUid: options.ownerUid || '',
             createdBy: '',
           });
         }
@@ -1447,7 +1730,7 @@ export function evaluateDynamicImport(
 
       compositeKeyLabel = `${code || '(Missing Code)'} + ${loc || '(Default / No Location)'}`;
       const match = code
-        ? resolveMaterialLookup(code, loc, existing.materials)
+        ? resolveMaterialLookup(code, loc, workingMaterials, options.ownerUid)
         : null;
       if (match) {
         compositeKey = match.compositeKey;
@@ -1576,6 +1859,128 @@ export function evaluateDynamicImport(
           actionNote = 'Create new 1-to-1 Equipment–Vehicle pair';
         }
       }
+    } else if (options.module === 'diesel') {
+      dateValue = values.transactionDate || options.defaultStockDate;
+      const eqInput = (values.equipmentNumber || '').trim();
+      const vehInput = (values.vehicleNumber || '').trim();
+      const hasAssetIdentifier = Boolean(eqInput || vehInput);
+      const { kind: entryKind, warning: kindWarn } = resolveDieselEntryKind(
+        options.dieselImportMode,
+        values.dieselEntryKind || '',
+        hasAssetIdentifier
+      );
+      if (kindWarn) warnings.push(kindWarn);
+
+      const qty = numericValues.dieselLitres;
+      if (qty === undefined) {
+        errors.push('Missing Diesel Quantity (Litres)');
+      } else if (entryKind === 'adjustment') {
+        if (qty === 0) errors.push('Adjustment quantity cannot be 0');
+      } else if (qty <= 0) {
+        errors.push('Diesel quantity must be greater than 0 L');
+      }
+
+      if (entryKind === 'issue') {
+        const eqKey = eqInput ? normalizeCodeKey(eqInput) : '';
+        const vehKey = vehInput ? normalizeCodeKey(vehInput) : '';
+        const exEq = eqKey ? existingEqByKey.get(eqKey) : undefined;
+        const exVeh = vehKey ? existingVehByKey.get(vehKey) : undefined;
+
+        if (!eqInput && !vehInput) {
+          errors.push('Equipment Number or Vehicle Number is required for Diesel Issue');
+        } else if (eqInput && vehInput && exEq && exVeh && exEq.id !== exVeh.id) {
+          errors.push(
+            `Pair mismatch: ${eqInput} is paired with ${exEq.vehicleNumber}, not ${vehInput}`
+          );
+        } else if (eqInput && vehInput && exEq && !exVeh) {
+          errors.push(
+            `Vehicle "${vehInput}" does not match ${eqInput} (${exEq.vehicleNumber})`
+          );
+        } else if (eqInput && vehInput && !exEq && exVeh) {
+          errors.push(
+            `Equipment "${eqInput}" does not match ${vehInput} (${exVeh.equipmentNumber})`
+          );
+        }
+
+        const matchedMapping = exEq || exVeh;
+        compositeKey = `${dateValue}::ISSUE::${matchedMapping ? matchedMapping.id : eqKey || vehKey || excelRowNumber}::${qty ?? ''}`;
+        compositeKeyLabel = matchedMapping
+          ? `${matchedMapping.equipmentNumber} ↔ ${matchedMapping.vehicleNumber}`
+          : `${eqInput || '?'} ↔ ${vehInput || '?'}`;
+
+        if (errors.length > 0) {
+          status = 'invalid';
+          actionNote = errors[0];
+        } else if (!matchedMapping) {
+          status = 'missing-master';
+          actionNote = `Equipment/Vehicle (${eqInput || vehInput}) not registered in master`;
+        } else {
+          targetDocId = matchedMapping.id;
+          const nextBal = roundQty(simDieselBalance - (qty || 0));
+          if (nextBal < 0) {
+            status = 'invalid';
+            errors.push(
+              `Insufficient simulated diesel balance (${simDieselBalance} L available, need ${qty} L)`
+            );
+            actionNote = errors[0];
+          } else {
+            simDieselBalance = nextBal;
+            if (seenCompositeKeys.has(compositeKey)) {
+              warnings.push('Identical Date + Equipment + Litres row appears earlier in file');
+            }
+            seenCompositeKeys.add(compositeKey);
+            status = 'new';
+            actionNote = `Issue ${qty} L to ${matchedMapping.equipmentNumber} (Proj. tank: ${nextBal} L)`;
+            dieselMeta = {
+              entryKind: 'issue',
+              mappingId: matchedMapping.id,
+              equipmentNumber: matchedMapping.equipmentNumber,
+              vehicleNumber: matchedMapping.vehicleNumber,
+              projectedBalanceAfter: nextBal,
+            };
+          }
+        }
+      } else {
+        // Opening, Addition, or Signed Adjustment to Tank Stock
+        const refText = (values.supplierOrRef || '').trim();
+        compositeKey = `${dateValue}::${entryKind.toUpperCase()}::${refText || excelRowNumber}::${qty ?? ''}`;
+        compositeKeyLabel = `${entryKind.toUpperCase()} · ${dateValue}${refText ? ` · ${refText}` : ''}`;
+
+        if (errors.length > 0) {
+          status = 'invalid';
+          actionNote = errors[0];
+        } else if (entryKind === 'opening' && simDieselOpening > 0) {
+          status = 'existing-protected';
+          existingSummary = `Existing Opening: ${simDieselOpening} L`;
+          actionNote = 'Opening diesel stock already set — skipped (use Addition or Adjustment)';
+        } else {
+          const nextBal = roundQty(simDieselBalance + (qty || 0));
+          if (nextBal < 0) {
+            status = 'invalid';
+            errors.push(
+              `Tank balance would become negative (${nextBal} L from ${simDieselBalance} L)`
+            );
+            actionNote = errors[0];
+          } else {
+            simDieselBalance = nextBal;
+            if (entryKind === 'opening') {
+              simDieselOpening = qty || 0;
+            }
+            seenCompositeKeys.add(compositeKey);
+            status = entryKind === 'opening' ? 'new' : 'update';
+            actionNote =
+              entryKind === 'opening'
+                ? `Initialize Opening Diesel Stock = ${qty} L (Proj. tank: ${nextBal} L)`
+                : entryKind === 'addition'
+                  ? `Add +${qty} L diesel stock (Proj. tank: ${nextBal} L)`
+                  : `Adjust diesel stock ${qty && qty >= 0 ? `+${qty}` : qty} L (Proj. tank: ${nextBal} L)`;
+            dieselMeta = {
+              entryKind,
+              projectedBalanceAfter: nextBal,
+            };
+          }
+        }
+      }
     }
 
     rows.push({
@@ -1593,6 +1998,7 @@ export function evaluateDynamicImport(
       errors,
       actionNote,
       existingSummary,
+      dieselMeta,
     });
   }
 

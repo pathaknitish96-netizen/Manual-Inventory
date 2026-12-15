@@ -20,9 +20,14 @@ export const SCHEMA_LIMITS = {
   SUPPLIER_MAX: 120,
   METER_MAX: 40,
   EMAIL_MAX: 200,
+  ALLOWED_OWNERS_MAX: 10,
+  TEMPLATE_NAME_MAX: 80,
+  TEMPLATE_COLS_MAX: 60,
   KEY_PATTERN: /^[a-zA-Z0-9_\-]+$/,
   DATE_PATTERN: /^\d{4}-\d{2}-\d{2}$/,
 } as const;
+
+export type UserAccountStatus = 'pending' | 'approved' | 'rejected' | 'inactive';
 
 export interface UserProfile {
   uid: string;
@@ -30,6 +35,9 @@ export interface UserProfile {
   displayName: string;
   role: UserRole;
   active: boolean;
+  status?: UserAccountStatus;
+  allowedOwnerUids?: string[];
+  lastActiveAt?: Timestamp;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -40,6 +48,7 @@ export interface Employee {
   employeeKey: string;
   employeeName: string;
   department: string;
+  ownerUid?: string;
   createdBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -55,6 +64,7 @@ export interface Material {
   openingStock: number;
   currentStock: number;
   lastTxId?: string;
+  ownerUid?: string;
   createdBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -74,6 +84,7 @@ export interface MaterialIssue {
   quantity: number;
   balanceAfter: number;
   remarks: string;
+  ownerUid?: string;
   issuedByUid: string;
   issuedByEmail: string;
   createdAt?: Timestamp;
@@ -94,6 +105,7 @@ export interface StockMovement {
   newStock: number;
   storageLocation: string;
   remarks: string;
+  ownerUid?: string;
   performedByUid: string;
   performedByEmail: string;
   createdAt?: Timestamp;
@@ -106,17 +118,20 @@ export interface EquipmentVehicleMapping {
   equipmentKey: string;
   vehicleKey: string;
   description: string;
+  ownerUid?: string;
   createdBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
 export interface DieselLedger {
+  id?: string;
   openingStock: number;
   totalAdded: number;
   totalIssued: number;
   availableBalance: number;
   lastTxId?: string;
+  ownerUid?: string;
   updatedBy: string;
   updatedAt?: Timestamp;
 }
@@ -129,6 +144,7 @@ export interface DieselStockEntry {
   balanceAfter: number;
   supplierOrRef: string;
   remarks: string;
+  ownerUid?: string;
   performedByUid: string;
   performedByEmail: string;
   createdAt?: Timestamp;
@@ -144,9 +160,42 @@ export interface DieselIssue {
   balanceAfter: number;
   meterReading: string;
   remarks: string;
+  ownerUid?: string;
   issuedByUid: string;
   issuedByEmail: string;
   createdAt?: Timestamp;
+}
+
+export type ImportModuleKey =
+  | 'material_master'
+  | 'material_stock'
+  | 'diesel'
+  | 'employees'
+  | 'equipment_vehicles';
+
+export interface SharedImportTemplate {
+  id: string;
+  name: string;
+  module: ImportModuleKey;
+  headerMode: 'row' | 'none';
+  headerRowIndex: number;
+  columns: {
+    colIndex: number;
+    headerText: string;
+    mappedTo: string;
+  }[];
+  options: {
+    defaultUom?: string;
+    defaultDepartment?: string;
+    stockMode?: 'opening' | 'addition';
+    dieselImportMode?: 'auto' | 'issue' | 'addition' | 'opening' | 'adjustment';
+    appendCustomToText?: boolean;
+  };
+  published: boolean;
+  createdByUid: string;
+  createdByEmail: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
 }
 
 export type DateFilterMode = 'all' | 'single' | 'range' | 'month' | 'year';

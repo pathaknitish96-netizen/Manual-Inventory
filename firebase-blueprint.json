@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated site store staff profile with RBAC role.",
+      "description": "Authenticated site store staff profile with RBAC role and explicit scope assignments.",
       "type": "object",
       "properties": {
         "uid": {
@@ -28,6 +28,18 @@
         "active": {
           "type": "boolean"
         },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "inactive"]
+        },
+        "allowedOwnerUids": {
+          "type": "array",
+          "description": "Explicitly assigned owner UIDs accessible to Administrator or Viewer accounts."
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -41,7 +53,7 @@
     },
     "Employee": {
       "title": "Employee",
-      "description": "Manually maintained EPC site employee master record.",
+      "description": "Manually maintained EPC site employee master record scoped by ownerUid.",
       "type": "object",
       "properties": {
         "employeeCode": {
@@ -65,6 +77,12 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -80,11 +98,11 @@
           "format": "date-time"
         }
       },
-      "required": ["employeeCode", "employeeKey", "employeeName", "department", "createdBy", "createdAt", "updatedAt"]
+      "required": ["employeeCode", "employeeKey", "employeeName", "department", "ownerUid", "createdBy", "createdAt", "updatedAt"]
     },
     "Material": {
       "title": "Material",
-      "description": "EPC site material master and real-time stock balance.",
+      "description": "EPC site material master and real-time stock balance scoped by ownerUid.",
       "type": "object",
       "properties": {
         "materialCode": {
@@ -121,6 +139,12 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -136,11 +160,11 @@
           "format": "date-time"
         }
       },
-      "required": ["materialCode", "description", "uom", "storageLocation", "openingStock", "currentStock", "createdBy", "createdAt", "updatedAt"]
+      "required": ["materialCode", "description", "uom", "storageLocation", "openingStock", "currentStock", "ownerUid", "createdBy", "createdAt", "updatedAt"]
     },
     "MaterialIssue": {
       "title": "MaterialIssue",
-      "description": "Atomic material issue transaction record linked to employee and material.",
+      "description": "Atomic material issue transaction record linked to employee and material within the same ownerUid.",
       "type": "object",
       "properties": {
         "transactionDate": {
@@ -200,6 +224,12 @@
           "type": "string",
           "maxLength": 300
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "issuedByUid": {
           "type": "string",
           "minLength": 1,
@@ -216,11 +246,11 @@
           "format": "date-time"
         }
       },
-      "required": ["transactionDate", "employeeId", "employeeCode", "employeeName", "department", "materialId", "materialCode", "materialDescription", "uom", "quantity", "balanceAfter", "remarks", "issuedByUid", "issuedByEmail", "createdAt"]
+      "required": ["transactionDate", "employeeId", "employeeCode", "employeeName", "department", "materialId", "materialCode", "materialDescription", "uom", "quantity", "balanceAfter", "remarks", "ownerUid", "issuedByUid", "issuedByEmail", "createdAt"]
     },
     "StockMovement": {
       "title": "StockMovement",
-      "description": "Audit log of material opening stock uploads, additions, and admin adjustments.",
+      "description": "Audit log of material opening stock uploads, additions, and adjustments scoped by ownerUid.",
       "type": "object",
       "properties": {
         "transactionDate": {
@@ -270,6 +300,12 @@
           "type": "string",
           "maxLength": 300
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "performedByUid": {
           "type": "string",
           "minLength": 1,
@@ -286,11 +322,11 @@
           "format": "date-time"
         }
       },
-      "required": ["transactionDate", "materialId", "materialCode", "materialDescription", "uom", "movementType", "quantityDelta", "previousStock", "newStock", "storageLocation", "remarks", "performedByUid", "performedByEmail", "createdAt"]
+      "required": ["transactionDate", "materialId", "materialCode", "materialDescription", "uom", "movementType", "quantityDelta", "previousStock", "newStock", "storageLocation", "remarks", "ownerUid", "performedByUid", "performedByEmail", "createdAt"]
     },
     "EquipmentVehicleMapping": {
       "title": "EquipmentVehicleMapping",
-      "description": "One-to-one mapping between Equipment Number and Vehicle Number.",
+      "description": "One-to-one mapping between Equipment Number and Vehicle Number scoped by ownerUid.",
       "type": "object",
       "properties": {
         "equipmentNumber": {
@@ -319,6 +355,12 @@
           "type": "string",
           "maxLength": 160
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -334,11 +376,11 @@
           "format": "date-time"
         }
       },
-      "required": ["equipmentNumber", "vehicleNumber", "equipmentKey", "vehicleKey", "description", "createdBy", "createdAt", "updatedAt"]
+      "required": ["equipmentNumber", "vehicleNumber", "equipmentKey", "vehicleKey", "description", "ownerUid", "createdBy", "createdAt", "updatedAt"]
     },
     "MappingIndex": {
       "title": "MappingIndex",
-      "description": "Uniqueness lock index for equipment or vehicle codes.",
+      "description": "Per-owner uniqueness lock index for employee, equipment, or vehicle codes.",
       "type": "object",
       "properties": {
         "mappingId": {
@@ -352,16 +394,22 @@
           "minLength": 1,
           "maxLength": 40
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
       },
-      "required": ["mappingId", "code", "updatedAt"]
+      "required": ["mappingId", "code", "ownerUid", "updatedAt"]
     },
     "DieselLedger": {
       "title": "DieselLedger",
-      "description": "Site diesel tank cumulative balance ledger.",
+      "description": "Per-owner diesel tank cumulative balance ledger (doc id: {ownerUid}, plus untouched legacy main).",
       "type": "object",
       "properties": {
         "openingStock": {
@@ -382,6 +430,12 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "updatedBy": {
           "type": "string",
           "minLength": 1,
@@ -393,11 +447,11 @@
           "format": "date-time"
         }
       },
-      "required": ["openingStock", "totalAdded", "totalIssued", "availableBalance", "updatedBy", "updatedAt"]
+      "required": ["openingStock", "totalAdded", "totalIssued", "availableBalance", "ownerUid", "updatedBy", "updatedAt"]
     },
     "DieselStockEntry": {
       "title": "DieselStockEntry",
-      "description": "Opening diesel stock setup or authorized fuel addition record.",
+      "description": "Opening diesel stock setup or authorized fuel addition/adjustment record scoped by ownerUid.",
       "type": "object",
       "properties": {
         "transactionDate": {
@@ -423,6 +477,12 @@
           "type": "string",
           "maxLength": 300
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "performedByUid": {
           "type": "string",
           "minLength": 1,
@@ -439,11 +499,11 @@
           "format": "date-time"
         }
       },
-      "required": ["transactionDate", "entryType", "quantity", "balanceAfter", "supplierOrRef", "remarks", "performedByUid", "performedByEmail", "createdAt"]
+      "required": ["transactionDate", "entryType", "quantity", "balanceAfter", "supplierOrRef", "remarks", "ownerUid", "performedByUid", "performedByEmail", "createdAt"]
     },
     "DieselIssue": {
       "title": "DieselIssue",
-      "description": "Atomic diesel issue transaction record linked to paired equipment and vehicle.",
+      "description": "Atomic diesel issue transaction record linked to paired equipment and vehicle within ownerUid.",
       "type": "object",
       "properties": {
         "transactionDate": {
@@ -481,6 +541,12 @@
           "type": "string",
           "maxLength": 300
         },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "issuedByUid": {
           "type": "string",
           "minLength": 1,
@@ -497,57 +563,119 @@
           "format": "date-time"
         }
       },
-      "required": ["transactionDate", "mappingId", "equipmentNumber", "vehicleNumber", "quantity", "balanceAfter", "meterReading", "remarks", "issuedByUid", "issuedByEmail", "createdAt"]
+      "required": ["transactionDate", "mappingId", "equipmentNumber", "vehicleNumber", "quantity", "balanceAfter", "meterReading", "remarks", "ownerUid", "issuedByUid", "issuedByEmail", "createdAt"]
+    },
+    "SharedImportTemplate": {
+      "title": "SharedImportTemplate",
+      "description": "Master Admin-published Excel/CSV import column mapping template shared across approved operators.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "module": {
+          "type": "string",
+          "enum": ["material_master", "material_stock", "diesel", "employees", "equipment_vehicles"]
+        },
+        "headerMode": {
+          "type": "string",
+          "enum": ["row", "none"]
+        },
+        "headerRowIndex": {
+          "type": "number"
+        },
+        "columns": {
+          "type": "array"
+        },
+        "options": {
+          "type": "object"
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "module", "headerMode", "headerRowIndex", "columns", "options", "published", "createdByUid", "createdByEmail", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Authenticated user profiles with RBAC roles."
+      "description": "Authenticated user profiles with RBAC roles and assigned owner scopes."
     },
     "/employees/{employeeId}": {
       "schema": { "$ref": "#/entities/Employee" },
-      "description": "Manually maintained EPC site employees."
+      "description": "Manually maintained EPC site employees isolated by ownerUid."
     },
     "/employeeIndex/{employeeKey}": {
       "schema": { "$ref": "#/entities/MappingIndex" },
-      "description": "Uniqueness index for Employee Codes."
+      "description": "Per-owner uniqueness index for Employee Codes."
     },
     "/materials/{materialId}": {
       "schema": { "$ref": "#/entities/Material" },
-      "description": "Material master items and current stock levels."
+      "description": "Material master items and current stock levels isolated by ownerUid."
     },
     "/materialIssues/{issueId}": {
       "schema": { "$ref": "#/entities/MaterialIssue" },
-      "description": "Material issue transaction records."
+      "description": "Material issue transaction records isolated by ownerUid."
     },
     "/stockMovements/{movementId}": {
       "schema": { "$ref": "#/entities/StockMovement" },
-      "description": "Material stock openings, additions, and adjustments."
+      "description": "Material stock openings, additions, and adjustments isolated by ownerUid."
     },
     "/equipmentVehicles/{mappingId}": {
       "schema": { "$ref": "#/entities/EquipmentVehicleMapping" },
-      "description": "1-to-1 Equipment Number to Vehicle Number mappings."
+      "description": "1-to-1 Equipment Number to Vehicle Number mappings isolated by ownerUid."
     },
     "/equipmentIndex/{equipmentKey}": {
       "schema": { "$ref": "#/entities/MappingIndex" },
-      "description": "Uniqueness index for Equipment Numbers."
+      "description": "Per-owner uniqueness index for Equipment Numbers."
     },
     "/vehicleIndex/{vehicleKey}": {
       "schema": { "$ref": "#/entities/MappingIndex" },
-      "description": "Uniqueness index for Vehicle Numbers."
+      "description": "Per-owner uniqueness index for Vehicle Numbers."
     },
     "/dieselLedger/{ledgerId}": {
       "schema": { "$ref": "#/entities/DieselLedger" },
-      "description": "Authoritative diesel stock ledger (doc id: main)."
+      "description": "Authoritative per-owner diesel tank ledger (doc id: {ownerUid})."
     },
     "/dieselStockEntries/{entryId}": {
       "schema": { "$ref": "#/entities/DieselStockEntry" },
-      "description": "Diesel opening stock and addition history."
+      "description": "Diesel opening stock, addition, and adjustment history isolated by ownerUid."
     },
     "/dieselIssues/{issueId}": {
       "schema": { "$ref": "#/entities/DieselIssue" },
-      "description": "Diesel issue transaction records."
+      "description": "Diesel issue transaction records isolated by ownerUid."
+    },
+    "/sharedImportTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/SharedImportTemplate" },
+      "description": "Master Admin-published Excel/CSV import column mappings shared across approved operators."
     }
   }
 }

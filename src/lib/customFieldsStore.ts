@@ -1,7 +1,8 @@
 export type CustomFieldEntityType =
   | 'material'
   | 'employee'
-  | 'equipmentVehicle';
+  | 'equipmentVehicle'
+  | 'diesel';
 
 export interface SavedCustomFieldsEntry {
   entityType: CustomFieldEntityType;
@@ -11,18 +12,32 @@ export interface SavedCustomFieldsEntry {
   updatedAt: string;
 }
 
-const STORAGE_KEY = 'manual_inventory_custom_fields_v1';
+const LEGACY_STORAGE_KEY = 'manual_inventory_custom_fields_v1';
 
-export function loadAllCustomFields(): Record<string, SavedCustomFieldsEntry> {
+function storageKeyForUid(uid?: string): string {
+  return uid ? `${LEGACY_STORAGE_KEY}_${uid}` : LEGACY_STORAGE_KEY;
+}
+
+function readStorageMap(key: string): Record<string, SavedCustomFieldsEntry> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, SavedCustomFieldsEntry>;
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
   }
+}
+
+export function loadAllCustomFields(
+  uid?: string,
+  includeLegacy = false
+): Record<string, SavedCustomFieldsEntry> {
+  const scoped = readStorageMap(storageKeyForUid(uid));
+  if (!uid || !includeLegacy) return scoped;
+  const legacy = readStorageMap(LEGACY_STORAGE_KEY);
+  return { ...legacy, ...scoped };
 }
 
 export function buildCustomFieldStorageId(
@@ -32,10 +47,14 @@ export function buildCustomFieldStorageId(
   return `${entityType}:${recordKey}`;
 }
 
-export function saveCustomFieldsBatch(entries: SavedCustomFieldsEntry[]): void {
+export function saveCustomFieldsBatch(
+  entries: SavedCustomFieldsEntry[],
+  uid?: string
+): void {
   if (typeof window === 'undefined' || entries.length === 0) return;
   try {
-    const current = loadAllCustomFields();
+    const key = storageKeyForUid(uid);
+    const current = readStorageMap(key);
     for (const entry of entries) {
       if (Object.keys(entry.fields).length === 0) continue;
       const storageId = buildCustomFieldStorageId(
@@ -48,7 +67,7 @@ export function saveCustomFieldsBatch(entries: SavedCustomFieldsEntry[]): void {
         fields: { ...prevFields, ...entry.fields },
       };
     }
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+    window.localStorage.setItem(key, JSON.stringify(current));
   } catch {
     // Ignore localStorage quota failures so Firestore imports never fail
   }
@@ -56,9 +75,11 @@ export function saveCustomFieldsBatch(entries: SavedCustomFieldsEntry[]): void {
 
 export function getCustomFieldsForRecord(
   entityType: CustomFieldEntityType,
-  recordKey: string
+  recordKey: string,
+  uid?: string,
+  includeLegacy = false
 ): Record<string, string> | null {
-  const all = loadAllCustomFields();
+  const all = loadAllCustomFields(uid, includeLegacy);
   const entry = all[buildCustomFieldStorageId(entityType, recordKey)];
   if (!entry || Object.keys(entry.fields).length === 0) return null;
   return entry.fields;

@@ -116,7 +116,7 @@ export const EmployeeMaster: React.FC<EmployeeMasterProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && onGoToImport && (
+          {canEdit && onGoToImport && (
             <button
               type="button"
               onClick={onGoToImport}

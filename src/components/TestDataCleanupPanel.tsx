@@ -55,7 +55,8 @@ function normalizeCode(value?: string): string {
 function isTargetTestMaterial(m: Material): boolean {
   return (
     normalizeCode(m.materialCode) === 'M123' ||
-    m.id.toUpperCase() === 'MAT_M123'
+    m.id.toUpperCase() === 'MAT_M123' ||
+    m.id.toUpperCase().endsWith('__MAT_M123')
   );
 }
 
@@ -198,6 +199,7 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
           (mv) =>
             normalizeCode(mv.materialCode) === 'M123' ||
             mv.materialId.toUpperCase() === 'MAT_M123' ||
+            mv.materialId.toUpperCase().endsWith('__MAT_M123') ||
             selectedMaterialIds.has(mv.materialId) ||
             selectedMaterials.some(
               (m) =>
@@ -215,6 +217,7 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
           (iss) =>
             normalizeCode(iss.materialCode) === 'M123' ||
             iss.materialId.toUpperCase() === 'MAT_M123' ||
+            iss.materialId.toUpperCase().endsWith('__MAT_M123') ||
             selectedMaterialIds.has(iss.materialId) ||
             selectedMaterials.some(
               (m) =>
@@ -355,6 +358,7 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
           .slice(0, 4)
           .join(', ');
 
+        const targetLedgerOwner = dieselLedger?.ownerUid || user.uid;
         const result = await recordDieselStockEntry(
           {
             txId: generateId('dse'),
@@ -364,10 +368,11 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
             supplierOrRef: 'CLEANUP-HIRED001-PB21GK8080',
             remarks: `Master Admin diesel restoration (${dieselMath.offsettingDelta >= 0 ? '+' : ''}${dieselMath.offsettingDelta} L) for issues [${issueSummary || 'none'}] & ledger entries [${entrySummary || 'none'}].`,
           },
-          user
+          user,
+          targetLedgerOwner
         );
         logs.push(
-          `Recorded atomic dieselLedger/main adjustment (${dieselMath.offsettingDelta >= 0 ? '+' : ''}${formatQty(dieselMath.offsettingDelta)} L). Restored balance: ${formatQty(result.availableBalance)} L.`
+          `Recorded atomic dieselLedger/${targetLedgerOwner} adjustment (${dieselMath.offsettingDelta >= 0 ? '+' : ''}${formatQty(dieselMath.offsettingDelta)} L). Restored balance: ${formatQty(result.availableBalance)} L.`
         );
       }
 
@@ -625,7 +630,9 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
             </h4>
           </div>
           <span className="text-xs text-slate-600 tabular-nums">
-            <code className="bg-slate-100 px-1 rounded">dieselLedger/main</code>{' '}
+            <code className="bg-slate-100 px-1 rounded">
+              dieselLedger/{dieselLedger?.ownerUid || dieselLedger?.id || user.uid}
+            </code>{' '}
             Balance:{' '}
             <strong className="text-slate-900">
               {formatQty(dieselMath.currentBalance)} L
@@ -639,7 +646,9 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
           stock entries (if created during testing); an atomic{' '}
           <code className="bg-slate-100 px-1 rounded">adjustment</code>{' '}
           transaction will restore{' '}
-          <code className="bg-slate-100 px-1 rounded">dieselLedger/main</code>.
+          <code className="bg-slate-100 px-1 rounded">
+            dieselLedger/{dieselLedger?.ownerUid || dieselLedger?.id || user.uid}
+          </code>.
         </p>
 
         {dieselLedger && (
@@ -1004,7 +1013,7 @@ export const TestDataCleanupPanel: React.FC<TestDataCleanupPanelProps> = ({
                 {hasDieselMutation && (
                   <tr className="bg-blue-50/40">
                     <td className="py-2 px-3 font-mono">
-                      dieselLedger/main + new dieselStockEntries/dse_*
+                      dieselLedger/{dieselLedger?.ownerUid || user.uid} + new dieselStockEntries/dse_*
                     </td>
                     <td className="py-2 px-3">
                       Diesel Ledger Balance Restoration (entryType: adjustment)

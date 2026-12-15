@@ -70,5 +70,5 @@ jobs:
         env:
           VITE_BASE_PATH: /Manual-Inventory/
 
-      - name: Run all 10 Firestore Security Rules runtime tests
+      - name: Run all 14 Firestore Security Rules runtime tests
         run: npm run test:rules

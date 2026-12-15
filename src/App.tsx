@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   collection,
@@ -6,6 +6,7 @@ import {
   limit,
   onSnapshot,
   query,
+  where,
 } from 'firebase/firestore';
 import {
   AlertCircle,
@@ -49,7 +50,7 @@ import { ensureUserProfile } from './services/inventoryService';
 import type { ImportModule } from './lib/universalImporter';
 import {
   formatRoleLabel,
-  isAdminOrAboveRole,
+  isMasterAdminRole,
   isOperatorOrAboveRole,
   type AppTab,
   type DieselIssue,
@@ -59,6 +60,7 @@ import {
   type EquipmentVehicleMapping,
   type Material,
   type MaterialIssue,
+  type SharedImportTemplate,
   type StockMovement,
   type UserProfile,
   type UserRole,
@@ -68,7 +70,8 @@ const NAV_ITEMS: {
   id: AppTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  adminOnly?: boolean;
+  masterAdminOnly?: boolean;
+  operatorOrAboveOnly?: boolean;
 }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'material-issue', label: 'Material Issue', icon: ClipboardList },
@@ -77,8 +80,13 @@ const NAV_ITEMS: {
   { id: 'employees', label: 'Employee Master', icon: Users },
   { id: 'equipment', label: 'Equip & Vehicles', icon: Truck },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
-  { id: 'import-backup', label: 'Upload & Backup', icon: DatabaseBackup },
-  { id: 'users', label: 'User Roles', icon: Shield, adminOnly: true },
+  {
+    id: 'import-backup',
+    label: 'Upload & Backup',
+    icon: DatabaseBackup,
+    operatorOrAboveOnly: true,
+  },
+  { id: 'users', label: 'User Roles', icon: Shield, masterAdminOnly: true },
 ];
 
 const MOBILE_BOTTOM_TABS: {
@@ -99,6 +107,7 @@ function AppShell() {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const lastUidRef = useRef<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
   const [importModuleHint, setImportModuleHint] =
@@ -112,10 +121,24 @@ function AppShell() {
   const [materialIssues, setMaterialIssues] = useState<MaterialIssue[]>([]);
   const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
   const [mappings, setMappings] = useState<EquipmentVehicleMapping[]>([]);
-  const [dieselLedger, setDieselLedger] = useState<DieselLedger | null>(null);
+  const [dieselLedgers, setDieselLedgers] = useState<DieselLedger[]>([]);
   const [dieselStockEntries, setDieselStockEntries] = useState<DieselStockEntry[]>([]);
   const [dieselIssues, setDieselIssues] = useState<DieselIssue[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [sharedTemplates, setSharedTemplates] = useState<SharedImportTemplate[]>([]);
+
+  const clearStoreState = useCallback(() => {
+    setEmployees([]);
+    setMaterials([]);
+    setMaterialIssues([]);
+    setStockMovements([]);
+    setMappings([]);
+    setDieselLedgers([]);
+    setDieselStockEntries([]);
+    setDieselIssues([]);
+    setUsersList([]);
+    setSharedTemplates([]);
+  }, []);
 
   const notify = useCallback((msg: { type: 'success' | 'error'; text: string }) => {
     setToast(msg);
@@ -131,11 +154,17 @@ function AppShell() {
     setAuthError(null);
     try {
       const p = await ensureUserProfile(currentUser);
-      setProfile(p);
+      // Guard against stale async resolution after account switch or sign-out
+      if (lastUidRef.current === currentUser.uid) {
+        setProfile(p);
+      }
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Unable to load user profile.'
-      );
+      if (lastUidRef.current === currentUser.uid) {
+        setProfile(null);
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to load user profile.'
+        );
+      }
     }
   }, []);
 
@@ -150,37 +179,101 @@ function AppShell() {
     }
 
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      const prevUid = lastUidRef.current;
+      const nextUid = nextUser?.uid || null;
+      lastUidRef.current = nextUid;
+
+      // Immediately clear previous user's profile and store data on any account transition
+      if (prevUid !== nextUid || !nextUser) {
+        setProfile(null);
+        clearStoreState();
+        setActiveTab('dashboard');
+      }
+
       setUser(nextUser);
       if (nextUser) {
         await loadProfile(nextUser);
       } else {
         setProfile(null);
+        clearStoreState();
       }
       setAuthReady(true);
     });
     return unsub;
-  }, [loadProfile]);
+  }, [loadProfile, clearStoreState]);
 
+  const isVerifiedUser = !!user?.emailVerified;
   const isBootstrappedMasterAdmin =
-    !!user?.emailVerified &&
-    user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+    isVerifiedUser &&
+    user?.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
   const effectiveRole: UserRole = isBootstrappedMasterAdmin
     ? 'master_admin'
     : profile?.role || 'pending';
-  const isAdmin = isAdminOrAboveRole(effectiveRole);
+  const isApprovedStatus =
+    !profile?.status || profile.status === 'approved';
+  const isMasterAdmin = isMasterAdminRole(effectiveRole);
   const canIssue = isOperatorOrAboveRole(effectiveRole);
   const canReadStore =
     authReady &&
+    isVerifiedUser &&
     !!user &&
     !!profile &&
-    (isBootstrappedMasterAdmin || (profile.active && effectiveRole !== 'pending'));
+    profile.uid === user.uid &&
+    (isBootstrappedMasterAdmin ||
+      (profile.active === true &&
+        isApprovedStatus &&
+        effectiveRole !== 'pending'));
 
-  // Live Firestore subscriptions gated on auth readiness and active staff profile
+  const allowedOwnersKey = JSON.stringify(profile?.allowedOwnerUids || []);
+  const authorizedOwnerUids = useMemo(() => {
+    if (!user?.uid || isMasterAdmin) return [];
+    if (effectiveRole === 'admin' || effectiveRole === 'viewer') {
+      const assigned = Array.isArray(profile?.allowedOwnerUids)
+        ? profile.allowedOwnerUids
+        : [];
+      return Array.from(new Set([user.uid, ...assigned])).slice(0, 10);
+    }
+    return [user.uid];
+  }, [user?.uid, isMasterAdmin, effectiveRole, allowedOwnersKey, profile?.allowedOwnerUids]);
+
+  const dieselLedger = useMemo(() => {
+    if (!user?.uid || dieselLedgers.length === 0) return null;
+    return (
+      dieselLedgers.find((l) => l.id === user.uid || l.ownerUid === user.uid) ||
+      (isMasterAdmin ? dieselLedgers.find((l) => l.id === 'main') : null) ||
+      dieselLedgers[0] ||
+      null
+    );
+  }, [dieselLedgers, user?.uid, isMasterAdmin]);
+
+  // Live Firestore subscriptions gated strictly on auth readiness, approved active staff profile, and UID scope
   useEffect(() => {
-    if (!canReadStore) return;
+    if (!canReadStore || !user || (!isMasterAdmin && authorizedOwnerUids.length === 0)) {
+      clearStoreState();
+      return;
+    }
+
+    const buildScopedQuery = (colName: string, maxLimit: number) => {
+      const colRef = collection(db, colName);
+      if (isMasterAdmin) {
+        return query(colRef, limit(maxLimit));
+      }
+      if (authorizedOwnerUids.length === 1) {
+        return query(
+          colRef,
+          where('ownerUid', '==', authorizedOwnerUids[0]),
+          limit(maxLimit)
+        );
+      }
+      return query(
+        colRef,
+        where('ownerUid', 'in', authorizedOwnerUids),
+        limit(maxLimit)
+      );
+    };
 
     const unsubEmployees = onSnapshot(
-      query(collection(db, 'employees'), limit(1000)),
+      buildScopedQuery('employees', 1000),
       (snap) => {
         setEmployees(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Employee, 'id'>) }))
@@ -190,7 +283,7 @@ function AppShell() {
     );
 
     const unsubMaterials = onSnapshot(
-      query(collection(db, 'materials'), limit(2000)),
+      buildScopedQuery('materials', 2000),
       (snap) => {
         setMaterials(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Material, 'id'>) }))
@@ -200,7 +293,7 @@ function AppShell() {
     );
 
     const unsubMatIssues = onSnapshot(
-      query(collection(db, 'materialIssues'), limit(2000)),
+      buildScopedQuery('materialIssues', 2000),
       (snap) => {
         setMaterialIssues(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MaterialIssue, 'id'>) }))
@@ -210,7 +303,7 @@ function AppShell() {
     );
 
     const unsubMovements = onSnapshot(
-      query(collection(db, 'stockMovements'), limit(2000)),
+      buildScopedQuery('stockMovements', 2000),
       (snap) => {
         setStockMovements(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StockMovement, 'id'>) }))
@@ -220,7 +313,7 @@ function AppShell() {
     );
 
     const unsubMappings = onSnapshot(
-      query(collection(db, 'equipmentVehicles'), limit(1000)),
+      buildScopedQuery('equipmentVehicles', 1000),
       (snap) => {
         setMappings(
           snap.docs.map((d) => ({
@@ -232,16 +325,55 @@ function AppShell() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'equipmentVehicles')
     );
 
-    const unsubLedger = onSnapshot(
-      doc(db, 'dieselLedger', 'main'),
-      (snap) => {
-        setDieselLedger(snap.exists() ? (snap.data() as DieselLedger) : null);
-      },
-      (err) => handleFirestoreError(err, OperationType.GET, 'dieselLedger/main')
-    );
+    let unsubLedger: () => void;
+    if (isMasterAdmin) {
+      unsubLedger = onSnapshot(
+        query(collection(db, 'dieselLedger'), limit(50)),
+        (snap) => {
+          setDieselLedgers(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<DieselLedger, 'id'>),
+            }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'dieselLedger')
+      );
+    } else if (authorizedOwnerUids.length === 1) {
+      const targetUid = authorizedOwnerUids[0];
+      unsubLedger = onSnapshot(
+        doc(db, 'dieselLedger', targetUid),
+        (snap) => {
+          setDieselLedgers(
+            snap.exists()
+              ? [{ id: snap.id, ...(snap.data() as Omit<DieselLedger, 'id'>) }]
+              : []
+          );
+        },
+        (err) =>
+          handleFirestoreError(err, OperationType.GET, `dieselLedger/${targetUid}`)
+      );
+    } else {
+      unsubLedger = onSnapshot(
+        query(
+          collection(db, 'dieselLedger'),
+          where('ownerUid', 'in', authorizedOwnerUids),
+          limit(15)
+        ),
+        (snap) => {
+          setDieselLedgers(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<DieselLedger, 'id'>),
+            }))
+          );
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'dieselLedger')
+      );
+    }
 
     const unsubDieselEntries = onSnapshot(
-      query(collection(db, 'dieselStockEntries'), limit(1000)),
+      buildScopedQuery('dieselStockEntries', 1000),
       (snap) => {
         setDieselStockEntries(
           snap.docs.map((d) => ({
@@ -254,7 +386,7 @@ function AppShell() {
     );
 
     const unsubDieselIssues = onSnapshot(
-      query(collection(db, 'dieselIssues'), limit(2000)),
+      buildScopedQuery('dieselIssues', 2000),
       (snap) => {
         setDieselIssues(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DieselIssue, 'id'>) }))
@@ -273,11 +405,40 @@ function AppShell() {
       unsubDieselEntries();
       unsubDieselIssues();
     };
-  }, [canReadStore]);
+  }, [canReadStore, user, isMasterAdmin, authorizedOwnerUids, clearStoreState]);
 
-  // Admin-only Users list subscription
+  // Shared Import Templates subscription (active Operator+ only; Viewer denied in Rules)
   useEffect(() => {
-    if (!canReadStore || !isAdmin) {
+    if (!canReadStore || !canIssue) {
+      setSharedTemplates([]);
+      return;
+    }
+    const q = isMasterAdmin
+      ? query(collection(db, 'sharedImportTemplates'), limit(100))
+      : query(
+          collection(db, 'sharedImportTemplates'),
+          where('published', '==', true),
+          limit(100)
+        );
+    const unsubTemplates = onSnapshot(
+      q,
+      (snap) => {
+        setSharedTemplates(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SharedImportTemplate, 'id'>),
+          }))
+        );
+      },
+      (err) =>
+        handleFirestoreError(err, OperationType.LIST, 'sharedImportTemplates')
+    );
+    return unsubTemplates;
+  }, [canReadStore, canIssue, isMasterAdmin]);
+
+  // Master Admin-only Users list subscription
+  useEffect(() => {
+    if (!canReadStore || !isMasterAdmin) {
       setUsersList([]);
       return;
     }
@@ -289,7 +450,7 @@ function AppShell() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'users')
     );
     return unsubUsers;
-  }, [canReadStore, isAdmin]);
+  }, [canReadStore, isMasterAdmin]);
 
   if (!isFirebaseConfigured || !authReady || !user || !profile || !canReadStore) {
     return (
@@ -298,6 +459,7 @@ function AppShell() {
           authReady={authReady}
           firebaseOffline={firebaseOffline}
           userEmail={user?.email || null}
+          emailVerified={!!user?.emailVerified}
           profile={profile}
           authError={authError}
           onRetryProfile={() => user && loadProfile(user)}
@@ -307,11 +469,15 @@ function AppShell() {
     );
   }
 
-  const visibleNav = NAV_ITEMS.filter(
-    (item) => !item.adminOnly || isAdmin
-  );
+  const visibleNav = NAV_ITEMS.filter((item) => {
+    if (item.masterAdminOnly && !isMasterAdmin) return false;
+    if (item.operatorOrAboveOnly && !canIssue) return false;
+    return true;
+  });
 
   const navigate = (tab: AppTab) => {
+    if (tab === 'users' && !isMasterAdmin) return;
+    if (tab === 'import-backup' && !canIssue) return;
     setActiveTab(tab);
     setMobileMenuOpen(false);
   };
@@ -544,6 +710,10 @@ function AppShell() {
               dieselIssues={dieselIssues}
               user={user}
               role={effectiveRole}
+              onGoToImport={() => {
+                setImportModuleHint('diesel');
+                navigate('import-backup');
+              }}
               onNotify={notify}
             />
           )}
@@ -597,7 +767,7 @@ function AppShell() {
             />
           )}
 
-          {activeTab === 'import-backup' && (
+          {activeTab === 'import-backup' && canIssue && (
             <DataImportBackupView
               materials={materials}
               employees={employees}
@@ -605,8 +775,11 @@ function AppShell() {
               materialIssues={materialIssues}
               stockMovements={stockMovements}
               dieselLedger={dieselLedger}
+              dieselLedgers={dieselLedgers}
               dieselStockEntries={dieselStockEntries}
               dieselIssues={dieselIssues}
+              usersList={usersList}
+              sharedTemplates={sharedTemplates}
               user={user}
               role={effectiveRole}
               initialModule={importModuleHint}
@@ -614,7 +787,7 @@ function AppShell() {
             />
           )}
 
-          {activeTab === 'users' && isAdmin && (
+          {activeTab === 'users' && isMasterAdmin && (
             <UserManagement
               users={usersList}
               currentUid={user.uid}

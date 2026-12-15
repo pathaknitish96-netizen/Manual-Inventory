@@ -137,7 +137,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && onGoToImport && (
+          {canEdit && onGoToImport && (
             <button
               type="button"
               onClick={onGoToImport}

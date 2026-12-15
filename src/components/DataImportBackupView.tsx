@@ -17,6 +17,7 @@ import {
   formatRoleLabel,
   isAdminOrAboveRole,
   isMasterAdminRole,
+  isOperatorOrAboveRole,
   type DieselIssue,
   type DieselLedger,
   type DieselStockEntry,
@@ -24,9 +25,12 @@ import {
   type EquipmentVehicleMapping,
   type Material,
   type MaterialIssue,
+  type SharedImportTemplate,
   type StockMovement,
+  type UserProfile,
   type UserRole,
 } from '../types/inventory';
+import { OwnershipMigrationPanel } from './OwnershipMigrationPanel';
 import { TestDataCleanupPanel } from './TestDataCleanupPanel';
 import { UniversalImportWizard } from './UniversalImportWizard';
 
@@ -37,8 +41,11 @@ interface DataImportBackupViewProps {
   materialIssues: MaterialIssue[];
   stockMovements: StockMovement[];
   dieselLedger: DieselLedger | null;
+  dieselLedgers?: DieselLedger[];
   dieselStockEntries: DieselStockEntry[];
   dieselIssues: DieselIssue[];
+  usersList?: UserProfile[];
+  sharedTemplates?: SharedImportTemplate[];
   user: User;
   role: UserRole;
   initialModule?: ImportModule;
@@ -52,14 +59,18 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
   materialIssues,
   stockMovements,
   dieselLedger,
+  dieselLedgers = [],
   dieselStockEntries,
   dieselIssues,
+  usersList = [],
+  sharedTemplates = [],
   user,
   role,
   initialModule = 'material_master',
   onNotify,
 }) => {
   const isAdmin = isAdminOrAboveRole(role);
+  const canImport = isOperatorOrAboveRole(role);
   const isMasterAdmin = isMasterAdminRole(role);
   const [restoringBackup, setRestoringBackup] = useState(false);
 
@@ -85,7 +96,7 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
     a.download = `Manual_Inventory_Backup_${todayISO()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    onNotify({ type: 'success', text: 'Full JSON backup downloaded.' });
+    onNotify({ type: 'success', text: 'Operational JSON backup downloaded.' });
   };
 
   const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -126,19 +137,27 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
           Data Upload &amp; Backup
         </h2>
         <p className="text-sm text-slate-500 mt-0.5">
-          Universal Dynamic Excel/CSV Importer for Materials, Stock, Employees,
-          and Equipment–Vehicles · Full JSON Backup &amp; Restore
+          Universal Dynamic Excel/CSV Importer (Materials, Stock, Diesel, Employees, Equipment) · Operational Backup
         </p>
       </div>
 
-      {!isAdmin && (
+      {!canImport && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 flex items-start gap-2.5">
           <ShieldAlert className="w-5 h-5 shrink-0 text-amber-700 mt-0.5" />
           <span>
             You are signed in with <strong>{formatRoleLabel(role)}</strong>{' '}
-            access. Bulk Excel/CSV imports and JSON restore require{' '}
-            <strong>Administrator</strong> permissions. You can still download a
-            JSON backup snapshot below.
+            access. Bulk Excel/CSV imports require{' '}
+            <strong>Store Operator</strong> or{' '}
+            <strong>Administrator</strong> permissions.
+          </span>
+        </div>
+      )}
+
+      {canImport && !isAdmin && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 text-xs text-blue-900 flex items-start gap-2.5">
+          <ShieldAlert className="w-4 h-4 shrink-0 text-blue-700 mt-0.5" />
+          <span>
+            <strong>Store Operator Access:</strong> You can upload Material Master, Material Stock, Diesel (with saved custom templates), Employees, and Equipment–Vehicle files after preview confirmation, and download operational JSON backups. Master JSON Restore and Data Cleanup require Administrator / Master Admin privileges.
           </span>
         </div>
       )}
@@ -148,8 +167,12 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
         materials={materials}
         employees={employees}
         mappings={mappings}
+        dieselLedger={dieselLedger}
+        sharedTemplates={sharedTemplates}
         user={user}
+        canImport={canImport}
         isAdmin={isAdmin}
+        isMasterAdmin={isMasterAdmin}
         initialModule={initialModule}
         onNotify={onNotify}
       />
@@ -198,6 +221,22 @@ export const DataImportBackupView: React.FC<DataImportBackupViewProps> = ({
           )}
         </div>
       </section>
+
+      {isMasterAdmin && (
+        <OwnershipMigrationPanel
+          users={usersList}
+          employees={employees}
+          materials={materials}
+          mappings={mappings}
+          materialIssues={materialIssues}
+          stockMovements={stockMovements}
+          dieselStockEntries={dieselStockEntries}
+          dieselIssues={dieselIssues}
+          dieselLedgers={dieselLedgers}
+          role={role}
+          onNotify={onNotify}
+        />
+      )}
 
       {isMasterAdmin && (
         <TestDataCleanupPanel

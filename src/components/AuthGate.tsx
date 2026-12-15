@@ -9,6 +9,7 @@ interface AuthGateProps {
   authReady: boolean;
   firebaseOffline: boolean;
   userEmail: string | null;
+  emailVerified: boolean;
   profile: UserProfile | null;
   authError: string | null;
   onRetryProfile: () => void;
@@ -18,6 +19,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   authReady,
   firebaseOffline,
   userEmail,
+  emailVerified,
   profile,
   authError,
   onRetryProfile,
@@ -64,8 +66,46 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     );
   }
 
-  if (userEmail && profile && (profile.role === 'pending' || !profile.active)) {
-    const isPending = profile.role === 'pending';
+  if (userEmail && !emailVerified) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 shadow-sm text-center">
+          <AlertCircle className="w-10 h-10 text-amber-600 mx-auto mb-3" />
+          <h2 className="text-lg font-semibold text-slate-900">
+            Email Verification Required
+          </h2>
+          <p className="text-sm text-slate-600 mt-2 leading-relaxed">
+            Your signed-in account <strong>{userEmail}</strong> must have a verified email address before store access can be evaluated.
+          </p>
+          <div className="mt-5 flex justify-center">
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    userEmail &&
+    profile &&
+    (profile.role === 'pending' ||
+      !profile.active ||
+      profile.status === 'rejected' ||
+      profile.status === 'inactive' ||
+      profile.status === 'pending')
+  ) {
+    const isRejected = profile.status === 'rejected';
+    const isPending =
+      !isRejected &&
+      profile.status !== 'inactive' &&
+      (profile.role === 'pending' || profile.status === 'pending');
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 shadow-sm text-center">
@@ -75,16 +115,25 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <AlertCircle className="w-10 h-10 text-red-600 mx-auto mb-3" />
           )}
           <h2 className="text-lg font-semibold text-slate-900">
-            {isPending ? 'Pending Administrator Approval' : 'Account Deactivated'}
+            {isPending
+              ? 'Pending Master Admin Approval'
+              : isRejected
+                ? 'Access Request Rejected'
+                : 'Account Deactivated'}
           </h2>
           <p className="text-sm text-slate-600 mt-2 leading-relaxed">
             {isPending ? (
               <>
-                Your account <strong>{userEmail}</strong> is registered and awaiting activation by a Site Store Administrator before inventory access is granted.
+                Your account <strong>{userEmail}</strong> is registered with status{' '}
+                <strong>Pending</strong> and has zero access to inventory data until approved and assigned a role by the Master Admin.
+              </>
+            ) : isRejected ? (
+              <>
+                Your access request for <strong>{userEmail}</strong> was rejected by the Master Admin. All inventory records remain restricted.
               </>
             ) : (
               <>
-                Your access for <strong>{userEmail}</strong> has been disabled by a Site Store Administrator.
+                Your access for <strong>{userEmail}</strong> has been deactivated by the Master Admin. All inventory records remain restricted.
               </>
             )}
           </p>

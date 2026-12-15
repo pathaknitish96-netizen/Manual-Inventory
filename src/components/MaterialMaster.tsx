@@ -151,7 +151,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
             openingStock: parsedOpening,
           },
           user,
-          isAdmin
+          canEdit
         );
         onNotify({ type: 'success', text: `Added material ${materialCode.trim()}.` });
       }
@@ -240,7 +240,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && (
+          {canEdit && (
             <button
               type="button"
               onClick={onGoToImport}
@@ -363,7 +363,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
               />
             </div>
 
-            {!editing && isAdmin && (
+            {!editing && canEdit && (
               <div>
                 <label htmlFor="mat-opening" className="block text-sm font-medium text-slate-700 mb-1">
                   Opening Stock
@@ -400,7 +400,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
         </form>
       )}
 
-      {adjustTarget && isAdmin && (
+      {adjustTarget && canEdit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleAdjustSubmit}
@@ -408,7 +408,7 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
           >
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-base font-bold text-slate-900">Authorized Stock Adjustment</h3>
+                <h3 className="text-base font-bold text-slate-900">Authorized Stock Update</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {adjustTarget.materialCode} · Current Balance: {formatQty(adjustTarget.currentStock)} {adjustTarget.uom}
                 </p>
@@ -424,15 +424,21 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Adjustment Type</label>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Movement Type</label>
                 <select
                   value={adjustType}
                   onChange={(e) => setAdjustType(e.target.value as StockMovementType)}
                   className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
                 >
                   <option value="addition">Add Received Stock (+)</option>
-                  <option value="adjustment">Signed Adjustment (+/-)</option>
-                  <option value="opening">Set Exact Balance</option>
+                  {(isAdmin || (adjustTarget.openingStock === 0 && adjustTarget.currentStock === 0)) && (
+                    <option value="opening">
+                      {isAdmin ? 'Set Exact Balance' : 'Set Initial Opening Stock'}
+                    </option>
+                  )}
+                  {isAdmin && (
+                    <option value="adjustment">Signed Adjustment (+/-)</option>
+                  )}
                 </select>
               </div>
 
@@ -624,12 +630,12 @@ export const MaterialMaster: React.FC<MaterialMasterProps> = ({
                         {canEdit && (
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1">
-                              {isAdmin && (
+                              {canEdit && (
                                 <button
                                   type="button"
                                   onClick={() => openAdjust(mat)}
                                   className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-blue-700 hover:bg-blue-50 transition-colors"
-                                  title="Adjust stock (Admin)"
+                                  title={isAdmin ? 'Add or adjust stock' : 'Add received stock'}
                                 >
                                   <Sliders className="w-4 h-4" />
                                 </button>

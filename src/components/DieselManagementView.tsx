@@ -7,17 +7,18 @@ import {
   Eye,
   Fuel,
   PlusCircle,
+  Upload,
 } from 'lucide-react';
 import {
   createDefaultDateFilter,
   formatQty,
   generateId,
   matchesDateFilter,
+  roundQty,
   todayISO,
 } from '../lib/dateFilter';
 import { issueDieselAtomic, recordDieselStockEntry } from '../services/inventoryService';
 import {
-  isAdminOrAboveRole,
   isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type DateFilterState,
@@ -38,6 +39,7 @@ interface DieselManagementViewProps {
   dieselIssues: DieselIssue[];
   user: User;
   role: UserRole;
+  onGoToImport?: () => void;
   onNotify: (msg: { type: 'success' | 'error'; text: string }) => void;
 }
 
@@ -48,9 +50,9 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   dieselIssues,
   user,
   role,
+  onGoToImport,
   onNotify,
 }) => {
-  const isAdmin = isAdminOrAboveRole(role);
   const canIssue = isOperatorOrAboveRole(role);
   // Diesel Issue form state
   const [issueDate, setIssueDate] = useState(todayISO());
@@ -116,6 +118,14 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   );
 
   const availableBalance = Number(ledger?.availableBalance ?? 0);
+  const netAdjustmentDelta = ledger
+    ? roundQty(
+        availableBalance -
+          (Number(ledger.openingStock || 0) +
+            Number(ledger.totalAdded || 0) -
+            Number(ledger.totalIssued || 0))
+      )
+    : 0;
   const parsedIssueQty = Number(issueQty);
   const insufficientDiesel =
     !ledger ||
@@ -211,6 +221,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
 
     setSavingStock(true);
     try {
+      const targetTankOwnerUid = ledger?.ownerUid || user.uid;
       const { availableBalance: nextBal } = await recordDieselStockEntry(
         {
           txId: stockTxId,
@@ -220,7 +231,8 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           supplierOrRef,
           remarks: stockRemarks,
         },
-        user
+        user,
+        targetTankOwnerUid
       );
       onNotify({
         type: 'success',
@@ -251,22 +263,43 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           </p>
         </div>
 
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => {
-              setEntryType(ledger && ledger.openingStock > 0 ? 'addition' : 'opening');
-              setShowStockForm((prev) => !prev);
-            }}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            <PlusCircle className="w-4 h-4" />
-            <span>
-              {ledger && ledger.openingStock > 0 ? 'Add / Adjust Diesel Stock' : 'Enter Opening Diesel Stock'}
-            </span>
-          </button>
+        {canIssue && (
+          <div className="flex flex-wrap items-center gap-2">
+            {onGoToImport && (
+              <button
+                type="button"
+                onClick={onGoToImport}
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-4 h-4" />
+                <span>Excel Import</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setEntryType(ledger && ledger.openingStock > 0 ? 'addition' : 'opening');
+                setShowStockForm((prev) => !prev);
+              }}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <PlusCircle className="w-4 h-4" />
+              <span>
+                {ledger && ledger.openingStock > 0 ? 'Add / Adjust Diesel Stock' : 'Enter Opening Diesel Stock'}
+              </span>
+            </button>
+          </div>
         )}
       </div>
+
+      {ledger && !ledger.ownerUid && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 flex items-start gap-2.5">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+          <span>
+            Showing legacy shared tank <code className="bg-amber-100 px-1 rounded">dieselLedger/main</code> ({formatQty(availableBalance)} L). Run <strong>Safe Ownership Migration</strong> in <strong>Upload &amp; Backup</strong> before adding or issuing diesel so this exact balance is copied to your scoped tank.
+          </span>
+        </div>
+      )}
 
       {/* Diesel Tank KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -279,6 +312,11 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           >
             {formatQty(availableBalance)} L
           </p>
+          {Math.abs(netAdjustmentDelta) >= 0.001 && (
+            <p className="text-[11px] text-amber-700 mt-1 tabular-nums">
+              Includes {netAdjustmentDelta > 0 ? `+${formatQty(netAdjustmentDelta)}` : formatQty(netAdjustmentDelta)} L stock adjustment
+            </p>
+          )}
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs font-medium text-slate-500">Opening Stock</p>
@@ -300,13 +338,13 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         </div>
       </div>
 
-      {showStockForm && isAdmin && (
+      {showStockForm && canIssue && (
         <form
           onSubmit={handleStockEntrySubmit}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
         >
           <h3 className="text-base font-semibold text-slate-900">
-            Authorized Diesel Tank Entry (Admin)
+            Authorized Diesel Tank Entry
           </h3>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div>
