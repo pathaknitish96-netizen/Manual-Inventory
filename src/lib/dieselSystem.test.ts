@@ -796,11 +796,19 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     const preview = await inspectDieselWorkbook(buf, 'Diesel Data Dec-26.xlsx');
 
     // No manual mapping blockage or uncertainty!
+    assert.equal(preview.workbookFormat, 'matrix');
+    assert.equal(preview.detectedFormatLabel, 'Diesel Matrix Format');
     assert.equal(preview.hasUncertainty, false);
     assert.equal(preview.sheets.issue.detectedFormat, 'matrix');
     assert.equal(preview.sheets.issue.missingRequiredFields.length, 0);
     assert.equal(preview.sheets.issue.validRowCount, 4);
     assert.equal(preview.sheets.issue.sheetTotalQuantity, 620);
+
+    // Conventional table workbook still reports Transaction Table Format
+    const flatBuf = await makeThreeSheetSampleWorkbook();
+    const flatPreview = await inspectDieselWorkbook(flatBuf, 'Flat_Mar.xlsx');
+    assert.equal(flatPreview.workbookFormat, 'table');
+    assert.equal(flatPreview.detectedFormatLabel, 'Transaction Table Format');
 
     const ms = preview.sheets.issue.matrixSummary!;
     assert.equal(ms.dateRowNumber, 5);
@@ -861,6 +869,81 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(outIssueWs.getCell('F11').value, 145);
     assert.equal(outIssueWs.getCell('B10').value, 'OWN EQUIPMENT');
     assert.equal((outIssueWs.getCell('AK11').value as { formula?: string }).formula, 'SUM(F11:AJ11)');
+  });
+
+  it('handles Row 11 sub-headers below Row 5 formula date chain, trailing day numbers, merged section headings, and non-ISSUE tab name without falling back to Row 11 table mapping', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Diesel Sheet Dec-26'); // Custom sheet name (does not contain "ISSUE")
+    ws.getCell('A1').value = 'DIESEL CONSUMPTION DEC 2026';
+
+    // Row 5 dates: F5 = 2026-12-01, G5..AJ5 = formula chain =F5+1 without cached result, AK5 = 31 (trailing day count!)
+    ws.getCell('F5').value = new Date(Date.UTC(2026, 11, 1));
+    for (let col = 7; col <= 36; col += 1) {
+      const prevLetter = String.fromCharCode(64 + col - 1).replace(/./g, () => '');
+      void prevLetter;
+      const colRef =
+        col - 1 <= 26
+          ? String.fromCharCode(64 + col - 1)
+          : `A${String.fromCharCode(64 + col - 1 - 26)}`;
+      ws.getCell(5, col).value = { formula: `${colRef}5+1` };
+    }
+    ws.getCell(5, 37).value = 31; // Trailing numeric cell AK5 must NOT break sequence
+
+    // Ledger summary rows 6..10
+    ws.getRow(6).values = [null, 'Opening Balance', null, null, 'Ltr', 4000];
+    ws.getRow(7).values = [null, 'Receipt', null, null, 'Ltr', 1000];
+    ws.getRow(8).values = [null, 'Addition', null, null, 'Ltr', 0];
+    ws.getRow(9).values = [null, 'Total Consumption', null, null, 'Ltr', 150];
+    ws.getRow(10).values = [null, 'Closing Balance', null, null, 'Ltr', 4850];
+
+    // Row 11 headers BELOW Row 5 date row — must NOT be used as transaction header row!
+    ws.getRow(11).values = [
+      'Sl No',
+      'Description',
+      'Equipment No/Vehicle No',
+      'Equipment Code',
+      'Unit',
+    ];
+
+    // Row 12 merged section heading across A12:AL12 (would break naive cell readers without merge check)
+    ws.getCell('A12').value = 'OWN EQUIPMENT';
+    ws.mergeCells('A12:AL12');
+
+    // Row 13 valid equipment row
+    const r13 = ws.getRow(13);
+    r13.getCell(1).value = 1;
+    r13.getCell(2).value = 'Tipper Truck';
+    r13.getCell(3).value = 'KPTL/DW102';
+    r13.getCell(4).value = 'DW102';
+    r13.getCell(5).value = 'Ltr';
+    r13.getCell(6).value = 95; // 2026-12-01
+    r13.getCell(8).value = 55; // 2026-12-03
+
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const preview = await inspectDieselWorkbook(buf, 'Diesel Data Dec-26.xlsx');
+
+    assert.equal(preview.workbookFormat, 'matrix');
+    assert.equal(preview.detectedFormatLabel, 'Diesel Matrix Format');
+    assert.equal(preview.sheets.issue.matchedSheetName, 'Diesel Sheet Dec-26');
+    assert.equal(preview.sheets.issue.headerRowNumber, 5); // Row 5, NOT Row 11!
+    assert.equal(preview.sheets.issue.validationErrors.length, 0);
+    assert.equal(preview.sheets.issue.validRowCount, 2);
+    assert.equal(preview.sheets.issue.sheetTotalQuantity, 150);
+
+    const applied = await applyMappedDieselWorkbook(
+      preview.sourceBuffer,
+      preview.fileName,
+      preview.mappingConfig,
+      ACTOR,
+      []
+    );
+    assert.equal(applied.issues.length, 2);
+    assert.equal(applied.issues[0].category, 'OWN EQUIPMENT');
+    assert.equal(applied.issues[0].equipmentNumber, 'KPTL/DW102');
+    assert.equal(applied.issues[0].equipmentCode, 'DW102');
+    assert.equal(applied.issues[0].transactionDate, '2026-12-01');
+    assert.equal(applied.issues[1].transactionDate, '2026-12-03');
+    assert.equal(applied.issues[1].quantity, 55);
   });
 });
 

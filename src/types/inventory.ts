@@ -252,6 +252,8 @@ export interface WorkbookInspectionPreview {
     creditNote: SheetMappingInspection;
   };
   mappingConfig: UniversalWorkbookMappingConfig;
+  workbookFormat: SheetFormatMode;
+  detectedFormatLabel: 'Diesel Matrix Format' | 'Transaction Table Format';
   summaryTotals: {
     openingBalance: number;
     totalReceipts: number;

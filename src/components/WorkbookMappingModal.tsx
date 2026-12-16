@@ -242,13 +242,22 @@ export const WorkbookMappingModal: React.FC<WorkbookMappingModalProps> = ({
               <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h3
-                id="universal-mapping-title"
-                className="text-base sm:text-lg font-bold text-slate-900 truncate"
-              >
-                Workbook Import Preview &amp; Verification
-              </h3>
-              <p className="text-xs text-slate-600 mt-0.5 truncate">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3
+                  id="universal-mapping-title"
+                  className="text-base sm:text-lg font-bold text-slate-900"
+                >
+                  Transaction Table Import &amp; Verification
+                </h3>
+                <span
+                  data-testid="detected-format-indicator"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-slate-300 bg-slate-100 text-xs font-semibold text-slate-800"
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Detected Format: {preview.detectedFormatLabel}</span>
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-1 truncate">
                 <span className="font-mono font-medium text-slate-800">
                   {preview.fileName}
                 </span>{' '}

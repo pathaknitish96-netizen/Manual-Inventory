@@ -22,6 +22,7 @@ import {
   buildUpdatedDieselWorkbook,
 } from '../lib/dieselWorkbookProcessor';
 import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
+import { DieselMatrixPreviewModal } from './DieselMatrixPreviewModal';
 import { WorkbookMappingModal } from './WorkbookMappingModal';
 import {
   isOperatorOrAboveRole,
@@ -637,8 +638,8 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
                       {!s.found
                         ? '—'
                         : s.detectedFormat === 'matrix'
-                          ? 'Matrix (Daily Grid)'
-                          : 'Transaction Table'}
+                          ? 'Diesel Matrix Format'
+                          : 'Transaction Table Format'}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       {s.found && s.missingRequiredFields.length === 0 ? (
@@ -1102,8 +1103,20 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
         </div>
       )}
 
-      {/* Universal Column Mapping & Preview Modal */}
-      {pendingPreview && (
+      {/* Dedicated Matrix Preview Modal (bypasses generic column-mapping modal for matrix workbooks) */}
+      {pendingPreview && pendingPreview.workbookFormat === 'matrix' && (
+        <DieselMatrixPreviewModal
+          preview={pendingPreview}
+          updating={updatingMapping}
+          confirming={confirmingImport}
+          onUpdateMapping={handleUpdatePendingMapping}
+          onConfirmImport={handleConfirmImport}
+          onCancel={() => !confirmingImport && setPendingPreview(null)}
+        />
+      )}
+
+      {/* Conventional Transaction-Table Mapping Modal (only for non-matrix workbooks) */}
+      {pendingPreview && pendingPreview.workbookFormat !== 'matrix' && (
         <WorkbookMappingModal
           preview={pendingPreview}
           updating={updatingMapping}

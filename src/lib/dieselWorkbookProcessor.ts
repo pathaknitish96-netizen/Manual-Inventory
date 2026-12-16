@@ -1476,11 +1476,67 @@ function inferWorkbookMonthYear(
   return null;
 }
 
+function addUtcDaysISO(isoDate: string, days: number): string | null {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+  return Number.isNaN(dt.getTime()) ? null : formatDateUTC(dt);
+}
+
+function getMergedMasterInfo(cell: ExcelJS.Cell): {
+  isSlave: boolean;
+  masterCol: number;
+  masterRow: number;
+} {
+  const cellCol = Number(cell.col);
+  const cellRow = Number(cell.row);
+  if (!cell.isMerged || !cell.master) {
+    return { isSlave: false, masterCol: cellCol, masterRow: cellRow };
+  }
+  const mCol = Number(cell.master.col);
+  const mRow = Number(cell.master.row);
+  return {
+    isSlave: mCol !== cellCol || mRow !== cellRow,
+    masterCol: mCol,
+    masterRow: mRow,
+  };
+}
+
+function getEffectiveRowCellValue(
+  row: ExcelJS.Row,
+  colIndex: number
+): ExcelJS.CellValue {
+  const cell = row.getCell(colIndex);
+  const merge = getMergedMasterInfo(cell);
+  if (merge.isSlave && merge.masterCol < colIndex) {
+    return null;
+  }
+  return cell.value;
+}
+
 function parseMatrixDateCell(
   raw: ExcelJS.CellValue,
   inferredMonthYear: { year: number; month: number } | null
 ): { isoDate: string; kind: 'calendar' | 'dayNumber' } | null {
-  const { value } = unwrapCellPrimitive(raw);
+  const { value, formula } = unwrapCellPrimitive(raw);
+
+  // Handle Excel DATE(y, m, d) formulas even if cached result is missing
+  if ((value === null || value === undefined) && formula) {
+    const dateFn = formula.match(/DATE\s*\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)/i);
+    if (dateFn) {
+      const y = Number(dateFn[1]);
+      const m = Number(dateFn[2]);
+      const d = Number(dateFn[3]);
+      if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return {
+          isoDate: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+          kind: 'calendar',
+        };
+      }
+    }
+    return null;
+  }
+
   if (value === null || value === undefined) return null;
 
   if (typeof value === 'number') {
@@ -1505,34 +1561,38 @@ function parseMatrixDateCell(
     return { isoDate: formatDateUTC(value), kind: 'calendar' };
   }
 
-  const str = String(value).trim();
-  if (!str) return null;
-  if (/^\d{1,2}$/.test(str)) {
-    const day = Number(str);
-    if (day >= 1 && day <= 31) {
-      const base = inferredMonthYear || {
-        year: Number(todayISO().slice(0, 4)),
-        month: Number(todayISO().slice(5, 7)),
-      };
-      return {
-        isoDate: `${base.year}-${String(base.month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
-        kind: 'dayNumber',
-      };
-    }
-    return null;
-  }
+  const fullStr = String(value).trim();
+  if (!fullStr) return null;
 
-  // Only treat explicit date strings as dates (ignore totals/headers/plain text)
-  if (
-    /^\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2}/.test(str) ||
-    /^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(str) ||
-    /^\d{1,2}[/\-.\s][a-zA-Z]{3,}[/\-.\s]\d{2,4}$/.test(str) ||
-    /^\d{1,2}[/\-.\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(str)
-  ) {
-    const dMonNoYear = str.match(/^(\d{1,2})[/\-.\s](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*$/i);
+  // Support multi-line date headers like "01-Dec-26\nTue" or "1\nMon"
+  const candidates = fullStr.includes('\n')
+    ? [fullStr.split(/\r?\n/)[0].trim(), fullStr.replace(/\r?\n/g, ' ').trim()]
+    : [fullStr];
+
+  for (const str of candidates) {
+    if (!str) continue;
+    if (/^\d{1,2}$/.test(str)) {
+      const day = Number(str);
+      if (day >= 1 && day <= 31) {
+        const base = inferredMonthYear || {
+          year: Number(todayISO().slice(0, 4)),
+          month: Number(todayISO().slice(5, 7)),
+        };
+        return {
+          isoDate: `${base.year}-${String(base.month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          kind: 'dayNumber',
+        };
+      }
+      continue;
+    }
+
+    // DD-MMM / DD MMM (without year)
+    const dMonNoYear = str.match(
+      /^(\d{1,2})[/\-.\s]+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*$/i
+    );
     if (dMonNoYear) {
       const day = Number(dMonNoYear[1]);
-      const m = MONTH_NAME_INDEX[dMonNoYear[2].toLowerCase()];
+      const m = MONTH_NAME_INDEX[dMonNoYear[2].toLowerCase().slice(0, 3)];
       const y = inferredMonthYear?.year || Number(todayISO().slice(0, 4));
       if (m && day >= 1 && day <= 31) {
         return {
@@ -1541,8 +1601,49 @@ function parseMatrixDateCell(
         };
       }
     }
-    const iso = normalizeExcelDate(str, '');
-    return iso ? { isoDate: iso, kind: 'calendar' } : null;
+
+    // Month-first: "Dec-01", "Dec 1", "Dec-01-2026", "Dec 1, 26"
+    const monFirst = str.match(
+      /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[/\-.\s,]+(\d{1,2})(?:[/\-.\s,]+(\d{2,4}))?$/i
+    );
+    if (monFirst) {
+      const m = MONTH_NAME_INDEX[monFirst[1].toLowerCase().slice(0, 3)];
+      const day = Number(monFirst[2]);
+      let y = monFirst[3]
+        ? Number(monFirst[3])
+        : inferredMonthYear?.year || Number(todayISO().slice(0, 4));
+      if (y < 100) y += 2000;
+      if (m && day >= 1 && day <= 31) {
+        return {
+          isoDate: `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          kind: 'calendar',
+        };
+      }
+    }
+
+    // DD/MM or DD-MM without year (e.g. "01/12", "1-12")
+    const dmNoYear = str.match(/^(\d{1,2})[/.\-](\d{1,2})$/);
+    if (dmNoYear) {
+      const day = Number(dmNoYear[1]);
+      const m = Number(dmNoYear[2]);
+      const y = inferredMonthYear?.year || Number(todayISO().slice(0, 4));
+      if (m >= 1 && m <= 12 && day >= 1 && day <= 31) {
+        return {
+          isoDate: `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          kind: 'calendar',
+        };
+      }
+    }
+
+    // Standard full dates: YYYY-MM-DD, DD/MM/YYYY, DD-MMM-YY(YY)
+    if (
+      /^\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2}/.test(str) ||
+      /^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(str) ||
+      /^\d{1,2}[/\-.\s][a-zA-Z]{3,}[/\-.\s]\d{2,4}/.test(str)
+    ) {
+      const iso = normalizeExcelDate(str, '');
+      if (iso) return { isoDate: iso, kind: 'calendar' };
+    }
   }
 
   return null;
@@ -1561,32 +1662,85 @@ function detectIssueMatrixLayout(
   const inferredMonthYear = inferWorkbookMonthYear(ws, fileName);
   const maxColScan = Math.min(80, Math.max(ws.columnCount || 0, 40));
 
+  interface ParsedColDate {
+    colIndex: number;
+    colLetter: string;
+    isoDate: string;
+    kind: 'calendar' | 'dayNumber';
+  }
+
   const extractDateColsAtRow = (
     r: number,
     startCol = 5
   ): {
-    cols: { colIndex: number; colLetter: string; isoDate: string }[];
+    cols: ParsedColDate[];
     calendarCount: number;
     dayNumCount: number;
   } => {
     const row = ws.getRow(r);
-    const cols: { colIndex: number; colLetter: string; isoDate: string }[] = [];
-    let calendarCount = 0;
-    let dayNumCount = 0;
+    const resolvedByCol = new Map<number, ParsedColDate>();
 
     for (let c = startCol; c <= maxColScan; c += 1) {
-      const parsed = parseMatrixDateCell(row.getCell(c).value, inferredMonthYear);
+      const cell = row.getCell(c);
+      const merge = getMergedMasterInfo(cell);
+      if (merge.isSlave) continue;
+
+      let parsed = parseMatrixDateCell(cell.value, inferredMonthYear);
+
+      // Handle formula sequence like G5 = F5 + 1 without cached formula result
+      if (!parsed && c > startCol) {
+        const { formula } = unwrapCellPrimitive(cell.value);
+        if (formula) {
+          const plusMatch = formula.match(/\$?([A-Z]+)\$?\d+\s*\+\s*(\d+)/i);
+          if (plusMatch) {
+            const prevColEntry = resolvedByCol.get(c - 1);
+            const offsetDays = Number(plusMatch[2]);
+            if (prevColEntry && Number.isFinite(offsetDays) && offsetDays >= 1 && offsetDays <= 7) {
+              const nextIso = addUtcDaysISO(prevColEntry.isoDate, offsetDays);
+              if (nextIso) {
+                parsed = { isoDate: nextIso, kind: 'calendar' };
+              }
+            }
+          }
+        }
+      }
+
       if (parsed) {
-        cols.push({
+        resolvedByCol.set(c, {
           colIndex: c,
           colLetter: columnNumberToLetter(c),
           isoDate: parsed.isoDate,
+          kind: parsed.kind,
         });
-        if (parsed.kind === 'calendar') calendarCount += 1;
-        else dayNumCount += 1;
       }
     }
-    return { cols, calendarCount, dayNumCount };
+
+    const rawCols = Array.from(resolvedByCol.values()).sort(
+      (a, b) => a.colIndex - b.colIndex
+    );
+    if (rawCols.length === 0) {
+      return { cols: [], calendarCount: 0, dayNumCount: 0 };
+    }
+
+    // Extract longest strictly increasing contiguous/near-contiguous run so trailing total columns never break detection
+    let bestRun: ParsedColDate[] = [];
+    let currentRun: ParsedColDate[] = [rawCols[0]];
+
+    for (let i = 1; i < rawCols.length; i += 1) {
+      const prev = currentRun[currentRun.length - 1];
+      const curr = rawCols[i];
+      if (curr.colIndex - prev.colIndex <= 2 && curr.isoDate > prev.isoDate) {
+        currentRun.push(curr);
+      } else {
+        if (currentRun.length > bestRun.length) bestRun = currentRun;
+        currentRun = [curr];
+      }
+    }
+    if (currentRun.length > bestRun.length) bestRun = currentRun;
+
+    const calendarCount = bestRun.filter((c) => c.kind === 'calendar').length;
+    const dayNumCount = bestRun.filter((c) => c.kind === 'dayNumber').length;
+    return { cols: bestRun, calendarCount, dayNumCount };
   };
 
   let dateRowNumber = overrideMatrix?.dateRowNumber ?? 0;
@@ -1597,27 +1751,31 @@ function detectIssueMatrixLayout(
       overrideMatrix.dateRowNumber,
       Math.max(2, overrideMatrix.dateStartCol || 5)
     );
-    dateColumns = res.cols;
+    dateColumns = res.cols.map(({ colIndex, colLetter, isoDate }) => ({
+      colIndex,
+      colLetter,
+      isoDate,
+    }));
   } else {
     const maxRowScan = Math.min(25, ws.rowCount || 25);
     let bestScore = 0;
     for (let r = 1; r <= maxRowScan; r += 1) {
       const res = extractDateColsAtRow(r, 5);
-      const validDaySequence =
-        res.dayNumCount >= 10 &&
-        res.cols.every((c, idx) => idx === 0 || c.isoDate > res.cols[idx - 1].isoDate);
-      const qualifies = res.calendarCount >= 5 || validDaySequence;
+      const qualifies = res.calendarCount >= 5 || res.dayNumCount >= 10;
       if (!qualifies) continue;
 
-      // Strongly prefer calendar dates and specifically Row 5 when tied
       const score =
         res.calendarCount * 4 +
         res.dayNumCount * 2 +
-        (r === 5 ? 3 : 0);
+        (r === 5 ? 4 : 0);
       if (score > bestScore) {
         bestScore = score;
         dateRowNumber = r;
-        dateColumns = res.cols;
+        dateColumns = res.cols.map(({ colIndex, colLetter, isoDate }) => ({
+          colIndex,
+          colLetter,
+          isoDate,
+        }));
       }
     }
   }
@@ -1644,7 +1802,7 @@ function detectIssueMatrixLayout(
   }
 
   // Detect Col B (Description), Col C (Equipment No/Vehicle No), Col D (Equipment Code)
-  // within metadata columns 1..(dateStartCol - 1). Default strictly to B=2, C=3, D=4 for Dec-26 matrix.
+  // across header rows 1..20 (including Row 11 headers below summary rows 6..10).
   let descriptionCol: number | null = dateStartCol > 2 ? 2 : null;
   let equipmentVehicleCol: number | null = dateStartCol > 3 ? 3 : null;
   let equipmentCodeCol: number | null = dateStartCol > 4 ? 4 : null;
@@ -1653,8 +1811,8 @@ function detectIssueMatrixLayout(
   let foundEqVehByHeader = false;
   let foundEqCodeByHeader = false;
 
-  const headerScanStart = Math.max(1, dateRowNumber - 2);
-  const headerScanEnd = Math.min(ws.rowCount || dateRowNumber + 6, Math.max(dateRowNumber + 6, 12));
+  const headerScanStart = 1;
+  const headerScanEnd = Math.min(ws.rowCount || 20, Math.max(dateRowNumber + 10, 20));
 
   for (let r = headerScanStart; r <= headerScanEnd; r += 1) {
     const row = ws.getRow(r);
@@ -1740,7 +1898,9 @@ const MATRIX_IGNORED_ROW_PATTERNS: RegExp[] = [
 function isMatrixSummaryText(text: string): boolean {
   const clean = text.trim();
   if (!clean) return false;
-  if (/^(?:total|totals|sub\s*total|issue|issues)$/i.test(clean)) return true;
+  if (/^(?:total|totals|sub\s*total|issue|issues|diesel issue|balance)$/i.test(clean)) {
+    return true;
+  }
   return MATRIX_IGNORED_ROW_PATTERNS.some((re) => re.test(clean));
 }
 
@@ -1748,23 +1908,34 @@ function isMatrixSubHeaderRow(
   colA: string,
   desc: string,
   eqVeh: string,
-  eqCode: string
+  eqCode: string,
+  extraMeta?: string
 ): boolean {
-  const joined = [colA, desc, eqVeh, eqCode]
+  const joined = [colA, desc, eqVeh, eqCode, extraMeta || '']
     .map((s) => normHeader(s))
     .filter(Boolean);
   if (joined.length === 0) return false;
   const headerMatches = joined.filter(
     (s) =>
       s === 'description' ||
-      s === 'sl no' ||
-      s === 'sr no' ||
-      s === 'equipment no vehicle no' ||
-      s === 'equipment code' ||
       s === 'particulars' ||
-      s === 'unit'
+      s === 'equipment description' ||
+      s === 'sl no' ||
+      s === 'sl' ||
+      s === 'sr no' ||
+      s === 's no' ||
+      s === 'equipment no vehicle no' ||
+      s === 'equipment vehicle' ||
+      s === 'equipment no' ||
+      s === 'vehicle no' ||
+      s === 'equipment code' ||
+      s === 'eqpt code' ||
+      s === 'unit' ||
+      s === 'uom' ||
+      s.includes('equipment no') ||
+      s.includes('equipment code')
   );
-  return headerMatches.length >= 2;
+  return headerMatches.length >= 2 || joined.some((s) => s === 'equipment no vehicle no');
 }
 
 function parseIssueMatrixCellValue(raw: ExcelJS.CellValue): {
@@ -1828,16 +1999,25 @@ function parseIssueMatrixRows(
   for (let r = dateRowNumber + 1; r <= ws.rowCount; r += 1) {
     const row = ws.getRow(r);
     const colA = cellToString(row.getCell(1).value);
-    const desc = descriptionCol ? cellToString(row.getCell(descriptionCol).value) : '';
+    const desc = descriptionCol
+      ? cellToString(getEffectiveRowCellValue(row, descriptionCol))
+      : '';
     const eqVehRaw = equipmentVehicleCol
-      ? cellToString(row.getCell(equipmentVehicleCol).value)
+      ? cellToString(getEffectiveRowCellValue(row, equipmentVehicleCol))
       : '';
     const eqCode = equipmentCodeCol
-      ? cellToString(row.getCell(equipmentCodeCol).value).slice(0, SCHEMA_LIMITS.CODE_MAX)
+      ? cellToString(getEffectiveRowCellValue(row, equipmentCodeCol)).slice(
+          0,
+          SCHEMA_LIMITS.CODE_MAX
+        )
       : '';
+    const colE =
+      matrix.config.dateStartCol > 5
+        ? cellToString(getEffectiveRowCellValue(row, 5))
+        : '';
 
-    // Skip sub-header row if headers span rows below dateRowNumber
-    if (isMatrixSubHeaderRow(colA, desc, eqVehRaw, eqCode)) {
+    // Skip sub-header row (e.g. Row 11 table headers below Row 5 date row)
+    if (isMatrixSubHeaderRow(colA, desc, eqVehRaw, eqCode, colE)) {
       ignoredRowsCount += 1;
       continue;
     }
@@ -1846,7 +2026,14 @@ function parseIssueMatrixRows(
     const invalidDailyCells: { colLetter: string; isoDate: string; rawText: string }[] = [];
 
     for (const dCol of matrix.dateColumns) {
-      const parsed = parseIssueMatrixCellValue(row.getCell(dCol.colIndex).value);
+      const cell = row.getCell(dCol.colIndex);
+      const merge = getMergedMasterInfo(cell);
+      // Merged banner across metadata cols (e.g. A10:AL10 section heading) is never a daily quantity
+      if (merge.isSlave && merge.masterCol < matrix.config.dateStartCol) {
+        continue;
+      }
+
+      const parsed = parseIssueMatrixCellValue(cell.value);
       if (parsed.kind === 'valid' && parsed.qty !== undefined) {
         dailyValues.push({
           colIndex: dCol.colIndex,
@@ -1873,7 +2060,8 @@ function parseIssueMatrixRows(
       isMatrixSummaryText(colA) ||
       isMatrixSummaryText(desc) ||
       isMatrixSummaryText(eqVehRaw) ||
-      isMatrixSummaryText(eqCode)
+      isMatrixSummaryText(eqCode) ||
+      isMatrixSummaryText(colE)
     ) {
       ignoredRowsCount += 1;
       continue;
@@ -2348,7 +2536,20 @@ export async function inspectDieselWorkbook(
     if (matched.ws) usedWorksheets.add(matched.ws.name);
   }
 
-  // Step 2: Content-based assignment for unallocated non-standard sheet names
+  // Step 2: Detect any Diesel Matrix worksheet for ISSUE first so receipt/CN never steal it
+  if (overrideConfig?.issue === undefined && !assignedSheetMap.issue) {
+    const remainingForMatrix = workbook.worksheets.filter((w) => !usedWorksheets.has(w.name));
+    for (const ws of remainingForMatrix) {
+      if (detectIssueMatrixLayout(ws, fileName)) {
+        assignedSheetMap.issue = ws;
+        sheetUncertainMap.issue = false;
+        usedWorksheets.add(ws.name);
+        break;
+      }
+    }
+  }
+
+  // Step 2b: Content-based assignment for any remaining unallocated non-standard sheet names
   for (const key of canonicalKeys) {
     if (overrideConfig?.[key] !== undefined || assignedSheetMap[key]) continue;
     const remaining = workbook.worksheets.filter((w) => !usedWorksheets.has(w.name));
@@ -2371,7 +2572,7 @@ export async function inspectDieselWorkbook(
     }
     if (bestWs) {
       assignedSheetMap[key] = bestWs;
-      sheetUncertainMap[key] = bestScore < 999; // Matrix is confident; tab guess prompts confirmation
+      sheetUncertainMap[key] = bestScore < 999;
       usedWorksheets.add(bestWs.name);
     }
   }
@@ -2652,6 +2853,11 @@ export async function inspectDieselWorkbook(
       issue: iCfg.config,
       creditNote: cCfg.config,
     },
+    workbookFormat: issueInspection.detectedFormat,
+    detectedFormatLabel:
+      issueInspection.detectedFormat === 'matrix'
+        ? 'Diesel Matrix Format'
+        : 'Transaction Table Format',
     summaryTotals: previewReconcile.summary,
     hasUncertainty,
     totalValidationErrors,
