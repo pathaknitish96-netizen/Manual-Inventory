@@ -895,17 +895,28 @@ function detectColumnsAtRow(
 }
 
 function findFallbackHeaderRow(ws: ExcelJS.Worksheet): number {
-  const maxScan = Math.min(40, ws.rowCount || 40);
+  const maxScan = Math.min(30, ws.rowCount || 30);
+  let bestRow = 1;
+  let bestCount = 0;
   for (let r = 1; r <= maxScan; r += 1) {
     const row = ws.getRow(r);
-    let nonEmpty = 0;
-    const maxCol = Math.min(40, ws.columnCount || 20);
+    let nonEmptyText = 0;
+    const texts: string[] = [];
+    const maxCol = Math.min(60, Math.max(ws.columnCount || 0, row.cellCount || 0, 20));
     for (let c = 1; c <= maxCol; c += 1) {
-      if (cellToString(row.getCell(c).value)) nonEmpty += 1;
+      const val = cellToString(row.getCell(c).value);
+      texts.push(val);
+      if (val && !/^\d+(\.\d+)?$/.test(val)) {
+        nonEmptyText += 1;
+      }
     }
-    if (nonEmpty >= 2) return r;
+    if (isSummaryRowText(texts)) continue;
+    if (nonEmptyText >= 2 && nonEmptyText > bestCount) {
+      bestCount = nonEmptyText;
+      bestRow = r;
+    }
   }
-  return 1;
+  return bestRow;
 }
 
 function detectHeaderRowAndColumns(
