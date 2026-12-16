@@ -127,6 +127,28 @@ export function calculateDieselBalanceFormula(
   };
 }
 
+export function resyncCreditNotesWithReceipts(
+  entries: DieselStockEntry[],
+  creditNotes: DieselCreditNoteRecord[]
+): DieselCreditNoteRecord[] {
+  return creditNotes.map((cn) => {
+    const refNorm = (cn.linkedReceiptRef || '').trim().toUpperCase();
+    if (!refNorm) {
+      return { ...cn, matchedReceiptId: undefined, matchStatus: 'missing_reference' };
+    }
+    const matched = entries.find(
+      (rec) =>
+        (rec.invoiceNumber && rec.invoiceNumber.trim().toUpperCase() === refNorm) ||
+        (rec.supplierOrRef && rec.supplierOrRef.trim().toUpperCase().includes(refNorm))
+    );
+    return {
+      ...cn,
+      matchedReceiptId: matched?.id,
+      matchStatus: matched ? 'matched' : 'unmatched',
+    };
+  });
+}
+
 export function recordDieselStockInMemory(
   entries: DieselStockEntry[],
   issues: DieselIssue[],
@@ -145,6 +167,7 @@ export function recordDieselStockInMemory(
   ledger: DieselLedger;
   entries: DieselStockEntry[];
   issues: DieselIssue[];
+  creditNotes: DieselCreditNoteRecord[];
   availableBalance: number;
 } {
   const qty = roundQty(input.quantity);
@@ -184,10 +207,11 @@ export function recordDieselStockInMemory(
   };
 
   const nextEntries = [entry, ...entries];
+  const syncedCns = resyncCreditNotesWithReceipts(nextEntries, creditNotes);
   const recomputed = recomputeWorkbookReconciliation(
     nextEntries,
     issues,
-    creditNotes,
+    syncedCns,
     actor.uid
   );
   if (recomputed.summary.closingBalance < 0) {
@@ -198,6 +222,7 @@ export function recordDieselStockInMemory(
     ledger: recomputed.ledger,
     entries: recomputed.receiptsWithBalances,
     issues: recomputed.issuesWithBalances,
+    creditNotes: syncedCns,
     availableBalance: recomputed.ledger.availableBalance,
   };
 }
@@ -219,6 +244,7 @@ export function updateDieselStockInMemory(
   ledger: DieselLedger;
   entries: DieselStockEntry[];
   issues: DieselIssue[];
+  creditNotes: DieselCreditNoteRecord[];
   availableBalance: number;
 } {
   const target = entries.find((e) => e.id === entryId);
@@ -246,10 +272,11 @@ export function updateDieselStockInMemory(
       : e
   );
 
+  const syncedCns = resyncCreditNotesWithReceipts(nextEntries, creditNotes);
   const recomputed = recomputeWorkbookReconciliation(
     nextEntries,
     issues,
-    creditNotes,
+    syncedCns,
     actorUid
   );
   if (recomputed.summary.closingBalance < 0) {
@@ -261,6 +288,7 @@ export function updateDieselStockInMemory(
     ledger: recomputed.ledger,
     entries: recomputed.receiptsWithBalances,
     issues: recomputed.issuesWithBalances,
+    creditNotes: syncedCns,
     availableBalance: recomputed.ledger.availableBalance,
   };
 }
@@ -275,13 +303,15 @@ export function deleteDieselStockInMemory(
   ledger: DieselLedger;
   entries: DieselStockEntry[];
   issues: DieselIssue[];
+  creditNotes: DieselCreditNoteRecord[];
   availableBalance: number;
 } {
   const nextEntries = entries.filter((e) => e.id !== entryId);
+  const syncedCns = resyncCreditNotesWithReceipts(nextEntries, creditNotes);
   const recomputed = recomputeWorkbookReconciliation(
     nextEntries,
     issues,
-    creditNotes,
+    syncedCns,
     actorUid
   );
   if (recomputed.summary.closingBalance < 0) {
@@ -293,6 +323,7 @@ export function deleteDieselStockInMemory(
     ledger: recomputed.ledger,
     entries: recomputed.receiptsWithBalances,
     issues: recomputed.issuesWithBalances,
+    creditNotes: syncedCns,
     availableBalance: recomputed.ledger.availableBalance,
   };
 }
@@ -462,6 +493,7 @@ export function updateCreditNoteEffectInMemory(
 ): {
   creditNotes: DieselCreditNoteRecord[];
   ledger: DieselLedger;
+  availableBalance: number;
 } {
   const nextCns = creditNotes.map((cn) => {
     if (cn.id !== cnId) return cn;
@@ -471,9 +503,119 @@ export function updateCreditNoteEffectInMemory(
     return { ...cn, effect, signedQuantity };
   });
   const recomputed = recomputeWorkbookReconciliation(entries, issues, nextCns, actorUid);
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Cannot apply Credit Note effect: resulting Diesel balance (${recomputed.summary.closingBalance} L) would be negative.`
+    );
+  }
   return {
     creditNotes: nextCns,
     ledger: recomputed.ledger,
+    availableBalance: recomputed.ledger.availableBalance,
+  };
+}
+
+export function updateCreditNoteInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  cnId: string,
+  updates: {
+    transactionDate: string;
+    creditNoteNumber: string;
+    linkedReceiptRef: string;
+    supplier: string;
+    quantity: number;
+    amount?: number;
+    effect: CreditNoteEffect;
+    remarks: string;
+  },
+  actorUid: string
+): {
+  creditNotes: DieselCreditNoteRecord[];
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  availableBalance: number;
+} {
+  const absQty = roundQty(Math.abs(Number(updates.quantity)));
+  if (!Number.isFinite(absQty) || absQty < 0) {
+    throw new Error('Enter a valid non-negative Credit Note quantity in Litres.');
+  }
+  const signedQuantity =
+    updates.effect === 'deduction'
+      ? -absQty
+      : updates.effect === 'addition'
+        ? absQty
+        : 0;
+
+  const rawNextCns = creditNotes.map((cn) =>
+    cn.id === cnId
+      ? {
+          ...cn,
+          transactionDate: updates.transactionDate,
+          creditNoteNumber: updates.creditNoteNumber.trim().slice(0, 60),
+          linkedReceiptRef: updates.linkedReceiptRef.trim().slice(0, 60),
+          supplier: updates.supplier.trim().slice(0, SCHEMA_LIMITS.SUPPLIER_MAX),
+          quantity: absQty,
+          amount:
+            updates.amount !== undefined && Number.isFinite(updates.amount)
+              ? roundQty(updates.amount)
+              : undefined,
+          effect: updates.effect,
+          signedQuantity,
+          remarks: updates.remarks.trim().slice(0, SCHEMA_LIMITS.REMARKS_MAX),
+        }
+      : cn
+  );
+
+  const syncedCns = resyncCreditNotesWithReceipts(entries, rawNextCns);
+  const recomputed = recomputeWorkbookReconciliation(
+    entries,
+    issues,
+    syncedCns,
+    actorUid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Cannot update Credit Note: resulting Diesel balance (${recomputed.summary.closingBalance} L) would be negative.`
+    );
+  }
+  return {
+    creditNotes: syncedCns,
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    availableBalance: recomputed.ledger.availableBalance,
+  };
+}
+
+export function deleteCreditNoteInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  cnId: string,
+  actorUid: string
+): {
+  creditNotes: DieselCreditNoteRecord[];
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  availableBalance: number;
+} {
+  const nextCns = creditNotes.filter((cn) => cn.id !== cnId);
+  const recomputed = recomputeWorkbookReconciliation(entries, issues, nextCns, actorUid);
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Cannot delete Credit Note: resulting Diesel balance (${recomputed.summary.closingBalance} L) would be negative.`
+    );
+  }
+  return {
+    creditNotes: nextCns,
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    availableBalance: recomputed.ledger.availableBalance,
   };
 }
 

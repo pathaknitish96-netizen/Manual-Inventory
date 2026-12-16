@@ -13,11 +13,13 @@ import {
 } from './dieselWorkbookProcessor';
 import {
   calculateDieselBalanceFormula,
+  deleteCreditNoteInMemory,
   deleteDieselIssueInMemory,
   deleteDieselStockInMemory,
   issueDieselInMemory,
   recordDieselStockInMemory,
   updateCreditNoteEffectInMemory,
+  updateCreditNoteInMemory,
   updateDieselIssueInMemory,
   updateDieselStockInMemory,
   upsertMappingsInMemory,
@@ -356,5 +358,99 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(res.created, 1);
     assert.equal(res.conflicts.length, 1);
     assert.equal(res.mappings.length, 1);
+  });
+
+  it('supports Opening Balance Edit/Delete, Credit Note Edit/Delete, and cleans deleted formula rows on export', async () => {
+    const buf = await makeThreeSheetSampleWorkbook();
+    const parsed = await inspectAndParseDieselWorkbook(buf, 'Diesel_Mar.xlsx', ACTOR, []);
+
+    // Starting balance: Opening(1000) + Receipt(2500) + CN(-50) - Issues(350) = 3100
+    assert.equal(parsed.session.closingBalance, 3100);
+
+    // 1. Edit Opening Balance (1000 -> 1500 => 3600 L)
+    const openEntry = parsed.receipts.find((r) => r.entryType === 'opening')!;
+    const updOpen = updateDieselStockInMemory(
+      parsed.receipts,
+      parsed.issues,
+      parsed.creditNotes,
+      openEntry.id,
+      {
+        transactionDate: openEntry.transactionDate,
+        quantity: 1500,
+        supplier: 'Tank Opening',
+        invoiceNumber: 'OPEN-MAR',
+        remarks: 'Corrected opening dip',
+      },
+      ACTOR.uid
+    );
+    assert.equal(updOpen.ledger.openingStock, 1500);
+    assert.equal(updOpen.availableBalance, 3600);
+
+    // 2. Edit Credit Note quantity (-50 -> -120 => 3530 L) and re-link receipt ref
+    const cnRow = parsed.creditNotes[0];
+    const updCn = updateCreditNoteInMemory(
+      updOpen.entries,
+      updOpen.issues,
+      updOpen.creditNotes,
+      cnRow.id,
+      {
+        transactionDate: '2026-03-08',
+        creditNoteNumber: 'CN-MAR-01',
+        linkedReceiptRef: 'INV-1001',
+        supplier: 'IndianOil Corp',
+        quantity: 120,
+        amount: 10800,
+        effect: 'deduction',
+        remarks: 'Updated shortage claim',
+      },
+      ACTOR.uid
+    );
+    assert.equal(updCn.creditNotes[0].signedQuantity, -120);
+    assert.equal(updCn.creditNotes[0].matchStatus, 'matched');
+    assert.equal(updCn.availableBalance, 3530);
+
+    // Export updated workbook and ensure edited CN quantity (-120) is written
+    const { buffer: editedBuf } = await buildUpdatedDieselWorkbook(
+      parsed.session,
+      updCn.entries,
+      updCn.issues,
+      updCn.creditNotes
+    );
+    const editedWb = new ExcelJS.Workbook();
+    await editedWb.xlsx.load(editedBuf);
+    const cnCellVal = editedWb.getWorksheet('CREDIT NOTE')!.getCell('G2').value;
+    assert.equal(cnCellVal, -120);
+
+    // 3. Delete Credit Note (-(-120) => 3650 L) and verify deleted row is cleared in export
+    const delCn = deleteCreditNoteInMemory(
+      updCn.entries,
+      updCn.issues,
+      updCn.creditNotes,
+      cnRow.id,
+      ACTOR.uid
+    );
+    assert.equal(delCn.creditNotes.length, 0);
+    assert.equal(delCn.availableBalance, 3650);
+
+    const { buffer: clearedBuf } = await buildUpdatedDieselWorkbook(
+      parsed.session,
+      delCn.entries,
+      delCn.issues,
+      delCn.creditNotes
+    );
+    const clearedWb = new ExcelJS.Workbook();
+    await clearedWb.xlsx.load(clearedBuf);
+    assert.equal(clearedWb.getWorksheet('CREDIT NOTE')!.getCell('G2').value, null);
+
+    // 4. Delete Opening Balance (-1500 => 2150 L)
+    const delOpen = deleteDieselStockInMemory(
+      delCn.entries,
+      delCn.issues,
+      delCn.creditNotes,
+      openEntry.id,
+      ACTOR.uid
+    );
+    assert.equal(delOpen.ledger.openingStock, 0);
+    assert.equal(delOpen.availableBalance, 2150);
   });
 });

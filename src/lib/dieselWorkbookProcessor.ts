@@ -1067,10 +1067,7 @@ function writeRowsPreservingSheetLayout(
     if (!rowData) {
       for (const colIdx of Object.values(detected.cols)) {
         const cell = targetRow.getCell(colIdx);
-        const unwrapped = unwrapCellPrimitive(cell.value);
-        if (!unwrapped.formula) {
-          cell.value = null;
-        }
+        cell.value = null;
       }
       continue;
     }
@@ -1080,16 +1077,22 @@ function writeRowsPreservingSheetLayout(
       const val = rowData[field];
       const cell = targetRow.getCell(colIdx);
       const unwrapped = unwrapCellPrimitive(cell.value);
-      if (!unwrapped.formula) {
+      if (unwrapped.formula) {
+        if (typeof val === 'number' && unwrapped.formulaResult === val) {
+          cell.value = { formula: unwrapped.formula, result: val };
+        } else {
+          cell.value = val ?? null;
+        }
+      } else {
         cell.value = val ?? null;
       }
     }
   }
 
-  // Update simple SUM(ColStart:ColEnd) formulas on summaryRowIdx if it exists and rows expanded
-  if (summaryRowIdx !== null && rows.length > 0) {
+  // Update simple SUM(ColStart:ColEnd) formulas on summaryRowIdx if it exists
+  if (summaryRowIdx !== null) {
     const sumRow = ws.getRow(summaryRowIdx);
-    const endDataRow = firstDataRow + rows.length - 1;
+    const endDataRow = Math.max(firstDataRow, firstDataRow + rows.length - 1);
     sumRow.eachCell((cell) => {
       const unwrapped = unwrapCellPrimitive(cell.value);
       if (unwrapped.formula) {

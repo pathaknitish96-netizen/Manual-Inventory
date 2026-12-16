@@ -46,12 +46,14 @@ import {
 } from './lib/firebase';
 import {
   createEmptyTemporaryState,
+  deleteCreditNoteInMemory,
   deleteDieselIssueInMemory,
   deleteDieselStockInMemory,
   hasAnyTemporaryData,
   issueDieselInMemory,
   recordDieselStockInMemory,
   updateCreditNoteEffectInMemory,
+  updateCreditNoteInMemory,
   updateDieselIssueInMemory,
   updateDieselStockInMemory,
   upsertMappingsInMemory,
@@ -479,6 +481,7 @@ function AppShell() {
         dieselLedger: res.ledger,
         dieselStockEntries: res.entries,
         dieselIssues: res.issues,
+        creditNotes: res.creditNotes,
       }));
       return res.availableBalance;
     },
@@ -516,6 +519,7 @@ function AppShell() {
         dieselLedger: res.ledger,
         dieselStockEntries: res.entries,
         dieselIssues: res.issues,
+        creditNotes: res.creditNotes,
       }));
       return res.availableBalance;
     },
@@ -543,6 +547,7 @@ function AppShell() {
         dieselLedger: res.ledger,
         dieselStockEntries: res.entries,
         dieselIssues: res.issues,
+        creditNotes: res.creditNotes,
       }));
       return res.availableBalance;
     },
@@ -647,26 +652,96 @@ function AppShell() {
     [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
   );
 
-  // Temporary Credit Note Effect Override
+  // Temporary Credit Note Effect Override, Edit & Delete
   const handleCreditNoteEffectChange = useCallback(
     (cnId: string, effect: CreditNoteEffect) => {
       const baseEntries = tempState.dieselActive
         ? tempState.dieselStockEntries
         : dieselStockEntries;
       const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
-      const res = updateCreditNoteEffectInMemory(
+      try {
+        const res = updateCreditNoteEffectInMemory(
+          baseEntries,
+          baseIssues,
+          tempState.creditNotes,
+          cnId,
+          effect,
+          actorInfo.uid
+        );
+        setTempState((prev) => ({
+          ...prev,
+          creditNotes: res.creditNotes,
+          dieselLedger: res.ledger,
+        }));
+      } catch (err) {
+        notify({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Unable to update Credit Note effect.',
+        });
+      }
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid, notify]
+  );
+
+  const handleCreditNoteUpdate = useCallback(
+    (
+      cnId: string,
+      updates: {
+        transactionDate: string;
+        creditNoteNumber: string;
+        linkedReceiptRef: string;
+        supplier: string;
+        quantity: number;
+        amount?: number;
+        effect: CreditNoteEffect;
+        remarks: string;
+      }
+    ) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const res = updateCreditNoteInMemory(
         baseEntries,
         baseIssues,
         tempState.creditNotes,
         cnId,
-        effect,
+        updates,
         actorInfo.uid
       );
       setTempState((prev) => ({
         ...prev,
         creditNotes: res.creditNotes,
         dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
       }));
+      return res.availableBalance;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  const handleCreditNoteDelete = useCallback(
+    (cnId: string) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const res = deleteCreditNoteInMemory(
+        baseEntries,
+        baseIssues,
+        tempState.creditNotes,
+        cnId,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        creditNotes: res.creditNotes,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.availableBalance;
     },
     [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
   );
@@ -1087,6 +1162,8 @@ function AppShell() {
                 });
               }}
               onCreditNoteEffectChange={handleCreditNoteEffectChange}
+              onCreditNoteUpdate={handleCreditNoteUpdate}
+              onCreditNoteDelete={handleCreditNoteDelete}
               onNotify={notify}
             />
           )}

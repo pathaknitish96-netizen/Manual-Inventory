@@ -5,10 +5,13 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Edit2,
   FileSpreadsheet,
   Info,
   RotateCcw,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { formatCurrency, formatQty } from '../lib/dateFilter';
 import {
@@ -21,6 +24,7 @@ import {
 import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
 import {
   isOperatorOrAboveRole,
+  SCHEMA_LIMITS,
   type CreditNoteEffect,
   type DieselCreditNoteRecord,
   type DieselIssue,
@@ -43,6 +47,20 @@ interface DataDownloadViewProps {
   onUploadWorkbook: (fileBuffer: ArrayBuffer, fileName: string) => Promise<void>;
   onClearTemporarySession: () => void;
   onCreditNoteEffectChange: (cnId: string, effect: CreditNoteEffect) => void;
+  onCreditNoteUpdate: (
+    cnId: string,
+    updates: {
+      transactionDate: string;
+      creditNoteNumber: string;
+      linkedReceiptRef: string;
+      supplier: string;
+      quantity: number;
+      amount?: number;
+      effect: CreditNoteEffect;
+      remarks: string;
+    }
+  ) => number;
+  onCreditNoteDelete: (cnId: string) => number;
   onNotify: (msg: { type: 'success' | 'error'; text: string }) => void;
 }
 
@@ -70,12 +88,91 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
   onUploadWorkbook,
   onClearTemporarySession,
   onCreditNoteEffectChange,
+  onCreditNoteUpdate,
+  onCreditNoteDelete,
   onNotify,
 }) => {
   const canEdit = isOperatorOrAboveRole(role);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+
+  const [editingCn, setEditingCn] = useState<DieselCreditNoteRecord | null>(null);
+  const [confirmDeleteCn, setConfirmDeleteCn] = useState<DieselCreditNoteRecord | null>(null);
+  const [cnDate, setCnDate] = useState('');
+  const [cnNumber, setCnNumber] = useState('');
+  const [cnReceiptRef, setCnReceiptRef] = useState('');
+  const [cnSupplier, setCnSupplier] = useState('');
+  const [cnQuantity, setCnQuantity] = useState('');
+  const [cnAmount, setCnAmount] = useState('');
+  const [cnEffect, setCnEffect] = useState<CreditNoteEffect>('deduction');
+  const [cnRemarks, setCnRemarks] = useState('');
+
+  const openEditCn = (cn: DieselCreditNoteRecord) => {
+    setEditingCn(cn);
+    setCnDate(cn.transactionDate);
+    setCnNumber(cn.creditNoteNumber || '');
+    setCnReceiptRef(cn.linkedReceiptRef || '');
+    setCnSupplier(cn.supplier || '');
+    setCnQuantity(String(cn.quantity));
+    setCnAmount(cn.amount !== undefined ? String(cn.amount) : '');
+    setCnEffect(cn.effect);
+    setCnRemarks(cn.remarks || '');
+  };
+
+  const handleSaveCnEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCn) return;
+    const qty = Number(cnQuantity);
+    if (!Number.isFinite(qty) || qty < 0) {
+      onNotify({ type: 'error', text: 'Enter a valid Credit Note quantity in Litres.' });
+      return;
+    }
+    const amt = cnAmount.trim() ? Number(cnAmount) : undefined;
+    if (amt !== undefined && !Number.isFinite(amt)) {
+      onNotify({ type: 'error', text: 'Enter a valid Credit Note amount or leave blank.' });
+      return;
+    }
+    try {
+      const nextBal = onCreditNoteUpdate(editingCn.id, {
+        transactionDate: cnDate,
+        creditNoteNumber: cnNumber,
+        linkedReceiptRef: cnReceiptRef,
+        supplier: cnSupplier,
+        quantity: qty,
+        amount: amt,
+        effect: cnEffect,
+        remarks: cnRemarks,
+      });
+      onNotify({
+        type: 'success',
+        text: `Updated Credit Note ${cnNumber || editingCn.id}. Closing balance: ${formatQty(nextBal)} L.`,
+      });
+      setEditingCn(null);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to update Credit Note.',
+      });
+    }
+  };
+
+  const handleConfirmDeleteCn = () => {
+    if (!confirmDeleteCn) return;
+    try {
+      const nextBal = onCreditNoteDelete(confirmDeleteCn.id);
+      onNotify({
+        type: 'success',
+        text: `Deleted Credit Note ${confirmDeleteCn.creditNoteNumber || confirmDeleteCn.id}. Closing balance: ${formatQty(nextBal)} L.`,
+      });
+      setConfirmDeleteCn(null);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to delete Credit Note.',
+      });
+    }
+  };
 
   const formulaStats = useMemo(
     () => calculateDieselBalanceFormula(receipts, issues, creditNotes, ledger),
@@ -500,91 +597,406 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
               No Credit Note rows found in the uploaded workbook.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Date</th>
-                    <th className="py-3 px-4">CN No.</th>
-                    <th className="py-3 px-4">Linked Receipt Ref</th>
-                    <th className="py-3 px-4">Receipt Match</th>
-                    <th className="py-3 px-4">Supplier</th>
-                    <th className="py-3 px-4 text-right">Qty (L)</th>
-                    <th className="py-3 px-4 text-right">Amount</th>
-                    <th className="py-3 px-4">Formula</th>
-                    <th className="py-3 px-4">Fuel Effect</th>
-                    <th className="py-3 px-4 text-right">Net Impact (L)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-sm">
-                  {creditNotes.map((cn) => (
-                    <tr key={cn.id} className="hover:bg-slate-50/80">
-                      <td className="py-3 px-4 tabular-nums text-xs text-slate-700 whitespace-nowrap">
-                        {cn.transactionDate}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
-                        {cn.creditNoteNumber || '—'}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs text-blue-800 whitespace-nowrap">
-                        {cn.linkedReceiptRef || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-xs whitespace-nowrap">
-                        {cn.matchStatus === 'matched' ? (
-                          <span className="font-medium text-emerald-700">Matched</span>
-                        ) : cn.matchStatus === 'unmatched' ? (
-                          <span className="font-medium text-amber-700">Unmatched</span>
-                        ) : (
-                          <span className="text-slate-500">Missing Ref</span>
+            <>
+              {/* Mobile Cards for Credit Notes */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {creditNotes.map((cn) => (
+                  <div key={cn.id} className="p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {cn.transactionDate} ·{' '}
+                          <span className="font-mono font-semibold text-slate-900">
+                            {cn.creditNoteNumber || 'No CN#'}
+                          </span>
+                        </p>
+                        <p className="text-xs font-mono text-blue-800 mt-0.5">
+                          Receipt Ref: {cn.linkedReceiptRef || '—'} (
+                          {cn.matchStatus === 'matched'
+                            ? 'Matched'
+                            : cn.matchStatus === 'unmatched'
+                              ? 'Unmatched'
+                              : 'Missing Ref'}
+                          )
+                        </p>
+                        {cn.supplier && (
+                          <p className="text-xs text-slate-600 mt-0.5">{cn.supplier}</p>
                         )}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-700">
-                        {cn.supplier || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-right tabular-nums text-xs text-slate-800 whitespace-nowrap">
-                        {formatQty(cn.quantity)} L
-                      </td>
-                      <td className="py-3 px-4 text-right tabular-nums text-xs text-slate-600 whitespace-nowrap">
-                        {cn.amount !== undefined ? formatCurrency(cn.amount) : '—'}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
-                        {cn.formulaText ? `=${cn.formulaText}` : '—'}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <select
-                          aria-label={`Fuel effect for ${cn.creditNoteNumber || cn.id}`}
-                          disabled={!canEdit}
-                          value={cn.effect}
-                          onChange={(e) =>
-                            onCreditNoteEffectChange(
-                              cn.id,
-                              e.target.value as CreditNoteEffect
-                            )
-                          }
-                          className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 disabled:bg-slate-100"
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p
+                          className={`text-sm font-bold tabular-nums ${
+                            cn.signedQuantity < 0
+                              ? 'text-red-700'
+                              : cn.signedQuantity > 0
+                                ? 'text-emerald-700'
+                                : 'text-slate-600'
+                          }`}
                         >
-                          <option value="deduction">Deduct (-)</option>
-                          <option value="addition">Add (+)</option>
-                          <option value="neutral">Info Only (0 L)</option>
-                        </select>
-                      </td>
-                      <td
-                        className={`py-3 px-4 text-right tabular-nums text-xs font-semibold whitespace-nowrap ${
-                          cn.signedQuantity < 0
-                            ? 'text-red-700'
-                            : cn.signedQuantity > 0
-                              ? 'text-emerald-700'
-                              : 'text-slate-500'
-                        }`}
+                          {cn.signedQuantity > 0 ? '+' : ''}
+                          {formatQty(cn.signedQuantity)} L
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          Raw: {formatQty(cn.quantity)} L
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                      <select
+                        aria-label={`Fuel effect for ${cn.creditNoteNumber || cn.id}`}
+                        disabled={!canEdit}
+                        value={cn.effect}
+                        onChange={(e) =>
+                          onCreditNoteEffectChange(
+                            cn.id,
+                            e.target.value as CreditNoteEffect
+                          )
+                        }
+                        className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 disabled:bg-slate-100"
                       >
-                        {cn.signedQuantity > 0 ? '+' : ''}
-                        {formatQty(cn.signedQuantity)} L
-                      </td>
+                        <option value="deduction">Deduct (-)</option>
+                        <option value="addition">Add (+)</option>
+                        <option value="neutral">Info Only (0 L)</option>
+                      </select>
+
+                      {canEdit && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openEditCn(cn)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCn(cn)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table for Credit Notes */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-4">Date</th>
+                      <th className="py-3 px-4">CN No.</th>
+                      <th className="py-3 px-4">Linked Receipt Ref</th>
+                      <th className="py-3 px-4">Receipt Match</th>
+                      <th className="py-3 px-4">Supplier</th>
+                      <th className="py-3 px-4 text-right">Qty (L)</th>
+                      <th className="py-3 px-4 text-right">Amount</th>
+                      <th className="py-3 px-4">Formula</th>
+                      <th className="py-3 px-4">Fuel Effect</th>
+                      <th className="py-3 px-4 text-right">Net Impact (L)</th>
+                      {canEdit && <th className="py-3 px-4 text-right">Actions</th>}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {creditNotes.map((cn) => (
+                      <tr key={cn.id} className="hover:bg-slate-50/80">
+                        <td className="py-3 px-4 tabular-nums text-xs text-slate-700 whitespace-nowrap">
+                          {cn.transactionDate}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+                          {cn.creditNoteNumber || '—'}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-blue-800 whitespace-nowrap">
+                          {cn.linkedReceiptRef || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs whitespace-nowrap">
+                          {cn.matchStatus === 'matched' ? (
+                            <span className="font-medium text-emerald-700">Matched</span>
+                          ) : cn.matchStatus === 'unmatched' ? (
+                            <span className="font-medium text-amber-700">Unmatched</span>
+                          ) : (
+                            <span className="text-slate-500">Missing Ref</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-700">
+                          {cn.supplier || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right tabular-nums text-xs text-slate-800 whitespace-nowrap">
+                          {formatQty(cn.quantity)} L
+                        </td>
+                        <td className="py-3 px-4 text-right tabular-nums text-xs text-slate-600 whitespace-nowrap">
+                          {cn.amount !== undefined ? formatCurrency(cn.amount) : '—'}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
+                          {cn.formulaText ? `=${cn.formulaText}` : '—'}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <select
+                            aria-label={`Fuel effect for ${cn.creditNoteNumber || cn.id}`}
+                            disabled={!canEdit}
+                            value={cn.effect}
+                            onChange={(e) =>
+                              onCreditNoteEffectChange(
+                                cn.id,
+                                e.target.value as CreditNoteEffect
+                              )
+                            }
+                            className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 disabled:bg-slate-100"
+                          >
+                            <option value="deduction">Deduct (-)</option>
+                            <option value="addition">Add (+)</option>
+                            <option value="neutral">Info Only (0 L)</option>
+                          </select>
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-right tabular-nums text-xs font-semibold whitespace-nowrap ${
+                            cn.signedQuantity < 0
+                              ? 'text-red-700'
+                              : cn.signedQuantity > 0
+                                ? 'text-emerald-700'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {cn.signedQuantity > 0 ? '+' : ''}
+                          {formatQty(cn.signedQuantity)} L
+                        </td>
+                        {canEdit && (
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditCn(cn)}
+                                className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                                title="Edit Credit Note"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCn(cn)}
+                                className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50"
+                                title="Delete Credit Note"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
+        </div>
+      )}
+
+      {/* Edit Credit Note Modal */}
+      {editingCn && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveCnEdit}
+            className="max-w-lg w-full bg-white rounded-xl border border-slate-200 p-5 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-semibold text-slate-900">
+                Edit Credit Note
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingCn(null)}
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                aria-label="Close Credit Note editor"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label htmlFor="cn-edit-date" className="block text-xs font-medium text-slate-700 mb-1">
+                  Credit Note Date <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="cn-edit-date"
+                  type="date"
+                  required
+                  value={cnDate}
+                  onChange={(e) => setCnDate(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-num" className="block text-xs font-medium text-slate-700 mb-1">
+                  CN Number
+                </label>
+                <input
+                  id="cn-edit-num"
+                  type="text"
+                  maxLength={60}
+                  value={cnNumber}
+                  onChange={(e) => setCnNumber(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-ref" className="block text-xs font-medium text-slate-700 mb-1">
+                  Linked Receipt Ref / Invoice No.
+                </label>
+                <input
+                  id="cn-edit-ref"
+                  type="text"
+                  maxLength={60}
+                  value={cnReceiptRef}
+                  onChange={(e) => setCnReceiptRef(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-sup" className="block text-xs font-medium text-slate-700 mb-1">
+                  Supplier
+                </label>
+                <input
+                  id="cn-edit-sup"
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.SUPPLIER_MAX}
+                  value={cnSupplier}
+                  onChange={(e) => setCnSupplier(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-qty" className="block text-xs font-medium text-slate-700 mb-1">
+                  Quantity (Litres) <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="cn-edit-qty"
+                  type="number"
+                  step="any"
+                  min="0"
+                  required
+                  value={cnQuantity}
+                  onChange={(e) => setCnQuantity(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-amt" className="block text-xs font-medium text-slate-700 mb-1">
+                  Amount (optional)
+                </label>
+                <input
+                  id="cn-edit-amt"
+                  type="number"
+                  step="any"
+                  value={cnAmount}
+                  onChange={(e) => setCnAmount(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-eff" className="block text-xs font-medium text-slate-700 mb-1">
+                  Fuel Effect <span className="text-red-600">*</span>
+                </label>
+                <select
+                  id="cn-edit-eff"
+                  value={cnEffect}
+                  onChange={(e) => setCnEffect(e.target.value as CreditNoteEffect)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                >
+                  <option value="deduction">Deduct from Balance (-)</option>
+                  <option value="addition">Add to Balance (+)</option>
+                  <option value="neutral">Info Only (0 L)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="cn-edit-rem" className="block text-xs font-medium text-slate-700 mb-1">
+                  Remarks
+                </label>
+                <input
+                  id="cn-edit-rem"
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.REMARKS_MAX}
+                  value={cnRemarks}
+                  onChange={(e) => setCnRemarks(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditingCn(null)}
+                className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="min-h-[42px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-sm font-semibold text-white"
+              >
+                Save Credit Note
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Credit Note Confirmation Modal */}
+      {confirmDeleteCn && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-xl border border-slate-200 p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-red-50 text-red-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Delete Credit Note?
+                </h3>
+                <p className="text-sm text-slate-600 mt-1">
+                  This will remove Credit Note{' '}
+                  <strong className="font-mono">
+                    {confirmDeleteCn.creditNoteNumber || confirmDeleteCn.id}
+                  </strong>{' '}
+                  ({confirmDeleteCn.signedQuantity > 0 ? '+' : ''}
+                  {formatQty(confirmDeleteCn.signedQuantity)} L) and automatically recalculate the Closing Diesel Balance.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteCn(null)}
+                className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteCn}
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-semibold text-white"
+              >
+                Delete Credit Note
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

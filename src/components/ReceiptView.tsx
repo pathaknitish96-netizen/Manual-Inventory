@@ -336,7 +336,13 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         >
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h3 className="text-base font-semibold text-slate-900">
-              {editing ? 'Edit Diesel Receipt' : 'New Diesel Receipt'}
+              {editing
+                ? editing.entryType === 'opening'
+                  ? 'Edit Opening Balance'
+                  : editing.entryType === 'adjustment'
+                    ? 'Edit Manual Adjustment'
+                    : 'Edit Diesel Receipt'
+                : 'New Diesel Receipt'}
             </h3>
             <button
               type="button"
@@ -610,22 +616,24 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                       <td className="py-3 px-4 text-xs text-slate-600">{row.remarks || '—'}</td>
                       {canWrite && (
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openEditForm(row)}
-                              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700"
-                              title="Edit receipt"
+                              className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                              title="Edit record"
                             >
-                              <Edit2 className="w-4 h-4" />
+                              <Edit2 className="w-3.5 h-3.5" />
+                              <span>Edit</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDelete(row)}
-                              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700"
-                              title="Delete receipt"
+                              className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50"
+                              title="Delete record"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
                             </button>
                           </div>
                         </td>
@@ -649,7 +657,11 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  Delete Diesel Receipt?
+                  {confirmDelete.entryType === 'opening'
+                    ? 'Delete Opening Balance?'
+                    : confirmDelete.entryType === 'adjustment'
+                      ? 'Delete Manual Adjustment?'
+                      : 'Delete Diesel Receipt?'}
                 </h3>
                 <p className="text-sm text-slate-600 mt-1">
                   This will remove the {formatQty(confirmDelete.quantity)} L entry from{' '}
