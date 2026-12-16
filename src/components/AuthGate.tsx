@@ -61,7 +61,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-10 h-10" />
         </div>
         <h1 className="text-lg font-bold text-slate-900">Manual Inventory</h1>
-        <p className="text-sm text-slate-500 mt-1">Connecting to EPC Site Store database...</p>
+        <p className="text-sm text-slate-500 mt-1">Connecting to Diesel Management database...</p>
       </div>
     );
   }
@@ -182,16 +182,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-11 h-11 rounded-xl shrink-0" />
             <div>
               <h1 className="text-xl font-bold text-slate-900">Manual Inventory</h1>
-              <p className="text-xs text-slate-500">EPC Site Store Management</p>
+              <p className="text-xs text-slate-500">Diesel Management System</p>
             </div>
           </div>
           <PWAInstallButton compact />
         </div>
 
         <div className="border-t border-slate-100 pt-5">
-          <h2 className="text-base font-semibold text-slate-900">Sign in to Site Store</h2>
+          <h2 className="text-base font-semibold text-slate-900">Sign in to Diesel Store</h2>
           <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-            Access real-time material stock, employee issues, equipment-vehicle mapping, and diesel tank ledgers.
+            Manage diesel receipts, equipment issues, equipment-vehicle mapping, 3-sheet Excel uploads, and diesel reports.
           </p>
 
           {(loginError || authError) && (

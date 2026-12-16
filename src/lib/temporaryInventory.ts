@@ -1,0 +1,522 @@
+import { generateId, normalizeCodeKey, roundQty } from './dateFilter';
+import { recomputeWorkbookReconciliation } from './dieselWorkbookProcessor';
+import {
+  SCHEMA_LIMITS,
+  type CreditNoteEffect,
+  type DieselCreditNoteRecord,
+  type DieselIssue,
+  type DieselLedger,
+  type DieselStockEntry,
+  type DieselWorkbookSession,
+  type EquipmentVehicleMapping,
+  type StockMovementType,
+} from '../types/inventory';
+
+export interface TemporaryDieselState {
+  sessionMode: 'temporary' | 'permanent';
+  dieselActive: boolean;
+  dieselLedger: DieselLedger | null;
+  dieselStockEntries: DieselStockEntry[];
+  dieselIssues: DieselIssue[];
+  creditNotes: DieselCreditNoteRecord[];
+  workbookSession: DieselWorkbookSession | null;
+  mappingsActive: boolean;
+  mappings: EquipmentVehicleMapping[];
+}
+
+export function createEmptyTemporaryState(
+  sessionMode: 'temporary' | 'permanent' = 'permanent'
+): TemporaryDieselState {
+  return {
+    sessionMode,
+    dieselActive: false,
+    dieselLedger: null,
+    dieselStockEntries: [],
+    dieselIssues: [],
+    creditNotes: [],
+    workbookSession: null,
+    mappingsActive: false,
+    mappings: [],
+  };
+}
+
+export function hasAnyTemporaryData(state: TemporaryDieselState): boolean {
+  return state.dieselActive || state.mappingsActive || state.workbookSession !== null;
+}
+
+export function recomputeDieselLedgerFromRecords(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  actorUid: string
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+} {
+  const res = recomputeWorkbookReconciliation(entries, issues, creditNotes, actorUid);
+  return {
+    ledger: res.ledger,
+    entries: res.receiptsWithBalances,
+    issues: res.issuesWithBalances,
+  };
+}
+
+export function calculateDieselBalanceFormula(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  fallbackLedger: DieselLedger | null
+): {
+  openingStock: number;
+  totalReceipts: number;
+  creditNoteAdjustment: number;
+  totalIssued: number;
+  closingBalance: number;
+} {
+  if (
+    entries.length === 0 &&
+    issues.length === 0 &&
+    creditNotes.length === 0 &&
+    fallbackLedger
+  ) {
+    const opening = roundQty(Number(fallbackLedger.openingStock || 0));
+    const added = roundQty(Number(fallbackLedger.totalAdded || 0));
+    const issued = roundQty(Number(fallbackLedger.totalIssued || 0));
+    const closing = roundQty(Number(fallbackLedger.availableBalance || 0));
+    const adj = roundQty(closing - (opening + added - issued));
+    return {
+      openingStock: opening,
+      totalReceipts: added,
+      creditNoteAdjustment: adj,
+      totalIssued: issued,
+      closingBalance: closing,
+    };
+  }
+
+  let openingStock = 0;
+  let totalReceipts = 0;
+  let totalStockAdj = 0;
+  for (const e of entries) {
+    const q = Number(e.quantity || 0);
+    if (e.entryType === 'opening') openingStock = roundQty(openingStock + q);
+    else if (e.entryType === 'addition') totalReceipts = roundQty(totalReceipts + q);
+    else totalStockAdj = roundQty(totalStockAdj + q);
+  }
+  const creditNet = roundQty(
+    creditNotes.reduce((sum, cn) => sum + Number(cn.signedQuantity || 0), 0)
+  );
+  const creditNoteAdjustment = roundQty(creditNet + totalStockAdj);
+  const totalIssued = roundQty(
+    issues.reduce((sum, i) => sum + Number(i.quantity || 0), 0)
+  );
+  const rawClosing = roundQty(
+    openingStock + totalReceipts + creditNoteAdjustment - totalIssued
+  );
+  const closingBalance =
+    fallbackLedger && creditNotes.length === 0
+      ? roundQty(Number(fallbackLedger.availableBalance ?? rawClosing))
+      : rawClosing;
+
+  return {
+    openingStock,
+    totalReceipts,
+    creditNoteAdjustment,
+    totalIssued,
+    closingBalance,
+  };
+}
+
+export function recordDieselStockInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  input: {
+    transactionDate: string;
+    entryType: StockMovementType;
+    quantity: number;
+    supplier?: string;
+    invoiceNumber?: string;
+    supplierOrRef?: string;
+    remarks: string;
+  },
+  actor: { uid: string; email: string }
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  availableBalance: number;
+} {
+  const qty = roundQty(input.quantity);
+  if (!Number.isFinite(qty) || (input.entryType !== 'adjustment' && qty <= 0) || qty === 0) {
+    throw new Error('Enter a valid diesel quantity.');
+  }
+
+  const existingOpening = entries.some((e) => e.entryType === 'opening');
+  if (input.entryType === 'opening' && existingOpening) {
+    throw new Error('Opening Diesel Stock is already entered in this session.');
+  }
+
+  const supplier = (input.supplier || '').trim().slice(0, SCHEMA_LIMITS.SUPPLIER_MAX);
+  const invoiceNumber = (input.invoiceNumber || '').trim().slice(0, SCHEMA_LIMITS.INVOICE_MAX);
+  const supplierOrRef =
+    (input.supplierOrRef || [supplier, invoiceNumber].filter(Boolean).join(' · ')).trim();
+
+  const entry: DieselStockEntry = {
+    id: generateId('tmp_dse'),
+    transactionDate: input.transactionDate,
+    entryType: input.entryType,
+    quantity: qty,
+    balanceAfter: 0,
+    supplierOrRef,
+    supplier,
+    invoiceNumber,
+    remarks: input.remarks.trim(),
+    entryLabel:
+      input.entryType === 'opening'
+        ? 'Opening Stock'
+        : input.entryType === 'addition'
+          ? 'Receipt'
+          : 'Adjustment',
+    ownerUid: actor.uid,
+    performedByUid: actor.uid,
+    performedByEmail: actor.email,
+  };
+
+  const nextEntries = [entry, ...entries];
+  const recomputed = recomputeWorkbookReconciliation(
+    nextEntries,
+    issues,
+    creditNotes,
+    actor.uid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error('Diesel balance cannot become negative.');
+  }
+
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    availableBalance: recomputed.ledger.availableBalance,
+  };
+}
+
+export function updateDieselStockInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  entryId: string,
+  updates: {
+    transactionDate: string;
+    quantity: number;
+    supplier?: string;
+    invoiceNumber?: string;
+    remarks: string;
+  },
+  actorUid: string
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  availableBalance: number;
+} {
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) throw new Error('Receipt record not found.');
+  const qty = roundQty(updates.quantity);
+  if (!Number.isFinite(qty) || (target.entryType !== 'adjustment' && qty <= 0) || qty === 0) {
+    throw new Error('Enter a valid diesel quantity.');
+  }
+
+  const supplier = (updates.supplier || '').trim().slice(0, SCHEMA_LIMITS.SUPPLIER_MAX);
+  const invoiceNumber = (updates.invoiceNumber || '').trim().slice(0, SCHEMA_LIMITS.INVOICE_MAX);
+  const supplierOrRef = [supplier, invoiceNumber].filter(Boolean).join(' · ');
+
+  const nextEntries = entries.map((e) =>
+    e.id === entryId
+      ? {
+          ...e,
+          transactionDate: updates.transactionDate,
+          quantity: qty,
+          supplier,
+          invoiceNumber,
+          supplierOrRef,
+          remarks: updates.remarks.trim(),
+        }
+      : e
+  );
+
+  const recomputed = recomputeWorkbookReconciliation(
+    nextEntries,
+    issues,
+    creditNotes,
+    actorUid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Cannot reduce receipt quantity: resulting Diesel balance (${recomputed.summary.closingBalance} L) would be negative.`
+    );
+  }
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    availableBalance: recomputed.ledger.availableBalance,
+  };
+}
+
+export function deleteDieselStockInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  entryId: string,
+  actorUid: string
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  availableBalance: number;
+} {
+  const nextEntries = entries.filter((e) => e.id !== entryId);
+  const recomputed = recomputeWorkbookReconciliation(
+    nextEntries,
+    issues,
+    creditNotes,
+    actorUid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Cannot delete receipt: resulting Diesel balance (${recomputed.summary.closingBalance} L) would be negative.`
+    );
+  }
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    availableBalance: recomputed.ledger.availableBalance,
+  };
+}
+
+export function issueDieselInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  input: {
+    transactionDate: string;
+    mapping?: EquipmentVehicleMapping;
+    equipmentNumber?: string;
+    vehicleNumber?: string;
+    quantity: number;
+    meterReading: string;
+    remarks: string;
+  },
+  actor: { uid: string; email: string }
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  balanceAfter: number;
+} {
+  const qty = roundQty(input.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Error('Diesel quantity must be greater than 0 L.');
+  }
+
+  const eq = (input.mapping?.equipmentNumber || input.equipmentNumber || '').trim();
+  const veh = (input.mapping?.vehicleNumber ?? input.vehicleNumber ?? '').trim();
+  if (!eq && !veh) {
+    throw new Error('Equipment or Vehicle Number is required.');
+  }
+
+  const issue: DieselIssue = {
+    id: generateId('tmp_di'),
+    transactionDate: input.transactionDate,
+    mappingId: input.mapping?.id || `tmp_asset_${generateId('map')}`,
+    equipmentNumber: eq,
+    vehicleNumber: veh,
+    quantity: qty,
+    balanceAfter: 0,
+    meterReading: input.meterReading.trim(),
+    remarks: input.remarks.trim(),
+    entryLabel: 'Issue',
+    ownerUid: actor.uid,
+    issuedByUid: actor.uid,
+    issuedByEmail: actor.email,
+  };
+
+  const nextIssues = [issue, ...issues];
+  const recomputed = recomputeWorkbookReconciliation(
+    entries,
+    nextIssues,
+    creditNotes,
+    actor.uid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error(
+      `Insufficient diesel balance. Requested ${qty} L exceeds available stock.`
+    );
+  }
+
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    balanceAfter: recomputed.ledger.availableBalance,
+  };
+}
+
+export function updateDieselIssueInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  issueId: string,
+  updates: {
+    transactionDate: string;
+    mapping?: EquipmentVehicleMapping;
+    quantity: number;
+    meterReading: string;
+    remarks: string;
+  },
+  actorUid: string
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  balanceAfter: number;
+} {
+  const qty = roundQty(updates.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Error('Diesel quantity must be greater than 0 L.');
+  }
+
+  const nextIssues = issues.map((iss) =>
+    iss.id === issueId
+      ? {
+          ...iss,
+          transactionDate: updates.transactionDate,
+          mappingId: updates.mapping ? updates.mapping.id : iss.mappingId,
+          equipmentNumber: updates.mapping
+            ? updates.mapping.equipmentNumber
+            : iss.equipmentNumber,
+          vehicleNumber: updates.mapping
+            ? updates.mapping.vehicleNumber
+            : iss.vehicleNumber,
+          quantity: qty,
+          meterReading: updates.meterReading.trim(),
+          remarks: updates.remarks.trim(),
+        }
+      : iss
+  );
+
+  const recomputed = recomputeWorkbookReconciliation(
+    entries,
+    nextIssues,
+    creditNotes,
+    actorUid
+  );
+  if (recomputed.summary.closingBalance < 0) {
+    throw new Error('Insufficient diesel balance for updated issue quantity.');
+  }
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    balanceAfter: recomputed.ledger.availableBalance,
+  };
+}
+
+export function deleteDieselIssueInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  issueId: string,
+  actorUid: string
+): {
+  ledger: DieselLedger;
+  entries: DieselStockEntry[];
+  issues: DieselIssue[];
+  balanceAfter: number;
+} {
+  const nextIssues = issues.filter((iss) => iss.id !== issueId);
+  const recomputed = recomputeWorkbookReconciliation(
+    entries,
+    nextIssues,
+    creditNotes,
+    actorUid
+  );
+  return {
+    ledger: recomputed.ledger,
+    entries: recomputed.receiptsWithBalances,
+    issues: recomputed.issuesWithBalances,
+    balanceAfter: recomputed.ledger.availableBalance,
+  };
+}
+
+export function updateCreditNoteEffectInMemory(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  creditNotes: DieselCreditNoteRecord[],
+  cnId: string,
+  effect: CreditNoteEffect,
+  actorUid: string
+): {
+  creditNotes: DieselCreditNoteRecord[];
+  ledger: DieselLedger;
+} {
+  const nextCns = creditNotes.map((cn) => {
+    if (cn.id !== cnId) return cn;
+    const absQty = roundQty(Math.abs(cn.quantity));
+    const signedQuantity =
+      effect === 'deduction' ? -absQty : effect === 'addition' ? absQty : 0;
+    return { ...cn, effect, signedQuantity };
+  });
+  const recomputed = recomputeWorkbookReconciliation(entries, issues, nextCns, actorUid);
+  return {
+    creditNotes: nextCns,
+    ledger: recomputed.ledger,
+  };
+}
+
+export function upsertMappingsInMemory(
+  baseMappings: EquipmentVehicleMapping[],
+  incoming: { equipmentNumber: string; vehicleNumber: string; description: string }[],
+  actorUid: string
+): { mappings: EquipmentVehicleMapping[]; created: number; updated: number; conflicts: string[] } {
+  const list = [...baseMappings];
+  let created = 0;
+  let updated = 0;
+  const conflicts: string[] = [];
+
+  for (const row of incoming) {
+    const eq = row.equipmentNumber.trim().slice(0, SCHEMA_LIMITS.CODE_MAX);
+    const veh = row.vehicleNumber.trim().slice(0, SCHEMA_LIMITS.CODE_MAX);
+    const desc = row.description.trim().slice(0, SCHEMA_LIMITS.SHORT_DESC_MAX);
+    if (!eq || !veh) continue;
+    const eqKey = normalizeCodeKey(eq);
+    const vehKey = normalizeCodeKey(veh);
+
+    const byEq = list.findIndex((m) => normalizeCodeKey(m.equipmentNumber) === eqKey);
+    const byVeh = list.findIndex((m) => normalizeCodeKey(m.vehicleNumber) === vehKey);
+
+    if (byEq >= 0 && byEq === byVeh) {
+      list[byEq] = { ...list[byEq], equipmentNumber: eq, vehicleNumber: veh, description: desc };
+      updated += 1;
+    } else if (byEq < 0 && byVeh < 0) {
+      list.push({
+        id: generateId('tmp_eqv'),
+        equipmentNumber: eq,
+        vehicleNumber: veh,
+        equipmentKey: eqKey,
+        vehicleKey: vehKey,
+        description: desc,
+        ownerUid: actorUid,
+        createdBy: actorUid,
+      });
+      created += 1;
+    } else {
+      conflicts.push(`${eq} ↔ ${veh} conflicts with an existing 1-to-1 pair.`);
+    }
+  }
+
+  return { mappings: list, created, updated, conflicts };
+}

@@ -1,13 +1,31 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { ArrowLeftRight, Edit2, Plus, Search, Trash2, Truck, Upload, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeftRight,
+  Download,
+  Edit2,
+  FileSpreadsheet,
+  Plus,
+  Search,
+  Trash2,
+  Truck,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  buildEquipmentMasterWorkbook,
+  buildThreeSheetTemplateWorkbook,
+  parseEquipmentExcelFile,
+} from '../lib/dieselWorkbookProcessor';
 import {
   addEquipmentVehicleMapping,
   deleteEquipmentVehicleMapping,
+  importEquipmentVehicleMappingsBulk,
   updateEquipmentVehicleMapping,
 } from '../services/inventoryService';
 import {
-  isAdminOrAboveRole,
   isOperatorOrAboveRole,
   SCHEMA_LIMITS,
   type EquipmentVehicleMapping,
@@ -18,27 +36,64 @@ interface EquipmentVehicleMasterProps {
   mappings: EquipmentVehicleMapping[];
   user: User;
   role: UserRole;
-  onGoToImport?: () => void;
+  isTemporaryMode: boolean;
+  onTemporaryAdd: (input: {
+    equipmentNumber: string;
+    vehicleNumber: string;
+    description: string;
+  }) => void;
+  onTemporaryUpdate: (
+    item: EquipmentVehicleMapping,
+    updates: { equipmentNumber: string; vehicleNumber: string; description: string }
+  ) => void;
+  onTemporaryDelete: (item: EquipmentVehicleMapping) => void;
+  onTemporaryBulkImport: (
+    rows: { equipmentNumber: string; vehicleNumber: string; description: string }[]
+  ) => { created: number; updated: number; conflicts: string[] };
   onNotify: (msg: { type: 'success' | 'error'; text: string }) => void;
+}
+
+function downloadArrayBuffer(buffer: ArrayBuffer, fileName: string) {
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   mappings,
   user,
   role,
-  onGoToImport,
+  isTemporaryMode,
+  onTemporaryAdd,
+  onTemporaryUpdate,
+  onTemporaryDelete,
+  onTemporaryBulkImport,
   onNotify,
 }) => {
-  const isAdmin = isAdminOrAboveRole(role);
   const canEdit = isOperatorOrAboveRole(role);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<EquipmentVehicleMapping | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<EquipmentVehicleMapping | null>(null);
 
   const [equipmentNumber, setEquipmentNumber] = useState('');
   const [vehicleNumber, setVehicleNumber] = useState('');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [uploadingExcel, setUploadingExcel] = useState(false);
+  const [importPreview, setImportPreview] = useState<{
+    fileName: string;
+    rows: { equipmentNumber: string; vehicleNumber: string; description: string }[];
+    warnings: string[];
+  } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -76,20 +131,28 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     setSubmitting(true);
     try {
       if (editing) {
-        await updateEquipmentVehicleMapping(editing, {
-          equipmentNumber,
-          vehicleNumber,
-          description,
-        });
+        if (isTemporaryMode) {
+          onTemporaryUpdate(editing, { equipmentNumber, vehicleNumber, description });
+        } else {
+          await updateEquipmentVehicleMapping(editing, {
+            equipmentNumber,
+            vehicleNumber,
+            description,
+          });
+        }
         onNotify({
           type: 'success',
-          text: `Updated 1-to-1 mapping: ${equipmentNumber.trim()} ↔ ${vehicleNumber.trim()}.`,
+          text: `Updated 1-to-1 pair: ${equipmentNumber.trim()} ↔ ${vehicleNumber.trim()}.`,
         });
       } else {
-        await addEquipmentVehicleMapping(
-          { equipmentNumber, vehicleNumber, description },
-          user.uid
-        );
+        if (isTemporaryMode) {
+          onTemporaryAdd({ equipmentNumber, vehicleNumber, description });
+        } else {
+          await addEquipmentVehicleMapping(
+            { equipmentNumber, vehicleNumber, description },
+            user.uid
+          );
+        }
         onNotify({
           type: 'success',
           text: `Mapped ${equipmentNumber.trim()} ↔ ${vehicleNumber.trim()}.`,
@@ -107,67 +170,237 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     }
   };
 
-  const handleDelete = async (item: EquipmentVehicleMapping) => {
-    if (!isAdmin) {
-      onNotify({ type: 'error', text: 'Only Administrators can delete equipment mappings.' });
-      return;
-    }
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete || deleting) return;
+    setDeleting(true);
     try {
-      await deleteEquipmentVehicleMapping(item);
+      if (isTemporaryMode) {
+        onTemporaryDelete(confirmDelete);
+      } else {
+        await deleteEquipmentVehicleMapping(confirmDelete);
+      }
       onNotify({
         type: 'success',
-        text: `Deleted mapping ${item.equipmentNumber} ↔ ${item.vehicleNumber}.`,
+        text: `Deleted mapping ${confirmDelete.equipmentNumber} ↔ ${confirmDelete.vehicleNumber}. Historical diesel issues remain intact.`,
       });
+      setConfirmDelete(null);
     } catch (err) {
       onNotify({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to delete mapping.',
       });
+    } finally {
+      setDeleting(false);
     }
+  };
+
+  const handleExcelPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const parsed = await parseEquipmentExcelFile(buf);
+      setImportPreview({
+        fileName: file.name,
+        rows: parsed.rows,
+        warnings: parsed.warnings,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to read Equipment Excel file.',
+      });
+    }
+  };
+
+  const handleConfirmExcelImport = async () => {
+    if (!importPreview || importPreview.rows.length === 0 || uploadingExcel) return;
+    setUploadingExcel(true);
+    try {
+      if (isTemporaryMode) {
+        const res = onTemporaryBulkImport(importPreview.rows);
+        onNotify({
+          type: res.conflicts.length > 0 && res.created + res.updated === 0 ? 'error' : 'success',
+          text: `Imported ${res.created} new, updated ${res.updated}${
+            res.conflicts.length > 0 ? `, ${res.conflicts.length} conflict(s) skipped` : ''
+          } (Temporary Session).`,
+        });
+      } else {
+        const res = await importEquipmentVehicleMappingsBulk(importPreview.rows, user);
+        onNotify({
+          type: res.created + res.updated > 0 ? 'success' : 'error',
+          text: `Saved ${res.created} new, updated ${res.updated}, skipped ${res.skipped} pair(s).`,
+        });
+      }
+      setImportPreview(null);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to import equipment Excel.',
+      });
+    } finally {
+      setUploadingExcel(false);
+    }
+  };
+
+  const handleDownloadEquipmentMaster = async () => {
+    const { buffer, fileName } = await buildEquipmentMasterWorkbook(mappings);
+    downloadArrayBuffer(buffer, fileName);
+    onNotify({ type: 'success', text: `Downloaded ${fileName}.` });
+  };
+
+  const handleDownloadTemplate = async () => {
+    const { buffer, fileName } = await buildThreeSheetTemplateWorkbook();
+    downloadArrayBuffer(buffer, fileName);
+    onNotify({ type: 'success', text: `Downloaded ${fileName}.` });
   };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">Equipment &amp; Vehicle Master</h2>
+          <h2 className="text-xl font-bold text-slate-900">Equipment Master</h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Strict 1-to-1 paired mapping · {mappings.length} active pairs
+            Strict 1-to-1 Equipment Number ↔ Vehicle Number pairs · {mappings.length} active
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {canEdit && onGoToImport && (
-            <button
-              type="button"
-              onClick={onGoToImport}
-              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Excel Import</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleDownloadEquipmentMaster}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 whitespace-nowrap"
+          >
+            <Download className="w-4 h-4 text-blue-700" />
+            <span>Download Equipment Master</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadTemplate}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-blue-700" />
+            <span>Download Excel Template</span>
+          </button>
           {canEdit && (
-            <button
-              type="button"
-              onClick={openAdd}
-              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Mapping</span>
-            </button>
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={handleExcelPick}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3.5 py-2 text-sm font-medium text-blue-800 whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" />
+                <span>Upload Excel</span>
+              </button>
+              <button
+                type="button"
+                onClick={openAdd}
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-semibold text-white whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add Pair</span>
+              </button>
+            </>
           )}
         </div>
       </div>
 
+      {/* Excel Import Preview Panel */}
+      {importPreview && canEdit && (
+        <div className="bg-white border border-blue-300 rounded-xl p-5 space-y-4 shadow-xs">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Equipment Excel Preview · {importPreview.fileName}
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {importPreview.rows.length} valid pair(s) ready to import
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportPreview(null)}
+              className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {importPreview.warnings.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
+              {importPreview.warnings.slice(0, 5).map((w, i) => (
+                <p key={i} className="flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{w}</span>
+                </p>
+              ))}
+            </div>
+          )}
+
+          {importPreview.rows.length > 0 && (
+            <div className="max-h-56 overflow-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200">
+                  <tr>
+                    <th className="py-2 px-3">Equipment Number</th>
+                    <th className="py-2 px-3">Vehicle Number</th>
+                    <th className="py-2 px-3">Description</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {importPreview.rows.slice(0, 30).map((r, i) => (
+                    <tr key={i}>
+                      <td className="py-2 px-3 font-mono font-semibold text-blue-800">
+                        {r.equipmentNumber}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-900">{r.vehicleNumber}</td>
+                      <td className="py-2 px-3 text-slate-600">{r.description || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={() => setImportPreview(null)}
+              className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={uploadingExcel || importPreview.rows.length === 0}
+              onClick={handleConfirmExcelImport}
+              className="min-h-[42px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 text-sm font-semibold text-white"
+            >
+              {uploadingExcel
+                ? 'Importing...'
+                : `Import ${importPreview.rows.length} Pair(s)`}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Add / Edit Form */}
       {showForm && canEdit && (
         <form
           onSubmit={handleSubmit}
           className="bg-white border border-blue-200 rounded-xl p-5 space-y-4 shadow-xs"
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h3 className="text-base font-semibold text-slate-900">
-              {editing ? 'Edit Equipment–Vehicle Pair' : 'New Equipment–Vehicle Mapping'}
+              {editing ? 'Edit Equipment–Vehicle Pair' : 'New Equipment–Vehicle Pair'}
             </h3>
             <button
               type="button"
@@ -214,7 +447,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
 
             <div>
               <label htmlFor="eq-desc" className="block text-sm font-medium text-slate-700 mb-1">
-                Asset Description (optional)
+                Description (optional)
               </label>
               <input
                 id="eq-desc"
@@ -239,7 +472,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
             <button
               type="submit"
               disabled={submitting}
-              className="min-h-[44px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-sm font-semibold text-white transition-colors"
+              className="min-h-[44px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-sm font-semibold text-white"
             >
               {submitting ? 'Saving...' : editing ? 'Save Mapping' : 'Create Mapping'}
             </button>
@@ -247,6 +480,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
         </form>
       )}
 
+      {/* Search & List */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-3.5 border-b border-slate-200 bg-slate-50/70">
           <div className="relative max-w-md">
@@ -266,11 +500,11 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
             <Truck className="w-9 h-9 text-slate-300 mx-auto mb-2.5" />
             <p className="text-sm font-medium text-slate-700">
               {mappings.length === 0
-                ? 'No Equipment–Vehicle mappings created yet'
+                ? 'No Equipment–Vehicle pairs registered yet'
                 : 'No matching equipment or vehicles'}
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              Add 1-to-1 pairs here so Diesel Issue auto-matches Equipment and Vehicle numbers.
+              Add 1-to-1 pairs manually or via Excel upload so Diesel Issue auto-fills matching numbers.
             </p>
           </div>
         ) : (
@@ -297,30 +531,26 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
                     <td className="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
                       {item.vehicleNumber}
                     </td>
-                    <td className="py-3 px-4 text-slate-600">
-                      {item.description || '—'}
-                    </td>
+                    <td className="py-3 px-4 text-slate-600">{item.description || '—'}</td>
                     {canEdit && (
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() => openEdit(item)}
-                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700 transition-colors"
-                            title="Edit mapping"
+                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-blue-50 hover:text-blue-700"
+                            title="Edit pair"
                           >
                             <Edit2 className="w-4 h-4" />
                           </button>
-                          {isAdmin && (
-                            <button
-                              type="button"
-                              onClick={() => handleDelete(item)}
-                              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 transition-colors"
-                              title="Delete mapping"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDelete(item)}
+                            className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700"
+                            title="Delete pair"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </td>
                     )}
@@ -331,6 +561,46 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
           </div>
         )}
       </div>
+
+      {/* Confirmation Modal */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-xl border border-slate-200 p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-red-50 text-red-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Delete Equipment Mapping?
+                </h3>
+                <p className="text-sm text-slate-600 mt-1">
+                  Removing <strong className="font-mono">{confirmDelete.equipmentNumber}</strong> ↔{' '}
+                  <strong className="font-mono">{confirmDelete.vehicleNumber}</strong> will NOT delete historical Diesel Issue records.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDelete(null)}
+                className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-semibold text-white"
+              >
+                {deleting ? 'Deleting...' : 'Delete Mapping'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -12,31 +12,29 @@ import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
-  ClipboardList,
-  DatabaseBackup,
+  Clock,
+  Download,
+  Droplets,
   Fuel,
-  LayoutDashboard,
   LogOut,
   Menu,
-  Package,
+  RotateCcw,
   Shield,
   Truck,
-  Users,
   X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
-import { DashboardView } from './components/DashboardView';
-import { DataImportBackupView } from './components/DataImportBackupView';
+import { DataDownloadView } from './components/DataDownloadView';
 import { DieselManagementView } from './components/DieselManagementView';
-import { EmployeeMaster } from './components/EmployeeMaster';
 import { EquipmentVehicleMaster } from './components/EquipmentVehicleMaster';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { MaterialIssueView } from './components/MaterialIssueView';
-import { MaterialMaster } from './components/MaterialMaster';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { ReceiptView } from './components/ReceiptView';
 import { ReportsView } from './components/ReportsView';
 import { UserManagement } from './components/UserManagement';
+import { normalizeCodeKey } from './lib/dateFilter';
+import { inspectAndParseDieselWorkbook } from './lib/dieselWorkbookProcessor';
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -46,22 +44,30 @@ import {
   OperationType,
   testConnection,
 } from './lib/firebase';
+import {
+  createEmptyTemporaryState,
+  deleteDieselIssueInMemory,
+  deleteDieselStockInMemory,
+  hasAnyTemporaryData,
+  issueDieselInMemory,
+  recordDieselStockInMemory,
+  updateCreditNoteEffectInMemory,
+  updateDieselIssueInMemory,
+  updateDieselStockInMemory,
+  upsertMappingsInMemory,
+  type TemporaryDieselState,
+} from './lib/temporaryInventory';
 import { ensureUserProfile } from './services/inventoryService';
-import type { ImportModule } from './lib/universalImporter';
 import {
   formatRoleLabel,
   isMasterAdminRole,
-  isOperatorOrAboveRole,
   type AppTab,
+  type CreditNoteEffect,
   type DieselIssue,
   type DieselLedger,
   type DieselStockEntry,
-  type Employee,
   type EquipmentVehicleMapping,
-  type Material,
-  type MaterialIssue,
-  type SharedImportTemplate,
-  type StockMovement,
+  type StockMovementType,
   type UserProfile,
   type UserRole,
 } from './types/inventory';
@@ -69,37 +75,19 @@ import {
 const NAV_ITEMS: {
   id: AppTab;
   label: string;
+  mobileLabel: string;
   icon: React.ComponentType<{ className?: string }>;
   masterAdminOnly?: boolean;
-  operatorOrAboveOnly?: boolean;
 }[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'material-issue', label: 'Material Issue', icon: ClipboardList },
-  { id: 'diesel', label: 'Diesel Issue', icon: Fuel },
-  { id: 'materials', label: 'Material Master', icon: Package },
-  { id: 'employees', label: 'Employee Master', icon: Users },
-  { id: 'equipment', label: 'Equip & Vehicles', icon: Truck },
-  { id: 'reports', label: 'Reports', icon: BarChart3 },
-  {
-    id: 'import-backup',
-    label: 'Upload & Backup',
-    icon: DatabaseBackup,
-    operatorOrAboveOnly: true,
-  },
-  { id: 'users', label: 'User Roles', icon: Shield, masterAdminOnly: true },
+  { id: 'receipt', label: 'Diesel Receipt', mobileLabel: 'Receipt', icon: Droplets },
+  { id: 'issue', label: 'Diesel Issue', mobileLabel: 'Issue', icon: Fuel },
+  { id: 'equipment', label: 'Equipment Master', mobileLabel: 'Equipment', icon: Truck },
+  { id: 'data-download', label: 'Data Download', mobileLabel: 'Download', icon: Download },
+  { id: 'reports', label: 'Diesel Reports', mobileLabel: 'Reports', icon: BarChart3 },
+  { id: 'users', label: 'User Roles', mobileLabel: 'Users', icon: Shield, masterAdminOnly: true },
 ];
 
-const MOBILE_BOTTOM_TABS: {
-  id: AppTab;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
-  { id: 'material-issue', label: 'Issue', icon: ClipboardList },
-  { id: 'diesel', label: 'Diesel', icon: Fuel },
-  { id: 'materials', label: 'Stock', icon: Package },
-  { id: 'reports', label: 'Reports', icon: BarChart3 },
-];
+const MOBILE_BOTTOM_TABS = NAV_ITEMS.filter((item) => !item.masterAdminOnly);
 
 function AppShell() {
   const [authReady, setAuthReady] = useState(false);
@@ -109,35 +97,32 @@ function AppShell() {
   const [authError, setAuthError] = useState<string | null>(null);
   const lastUidRef = useRef<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
-  const [importModuleHint, setImportModuleHint] =
-    useState<ImportModule>('material_master');
+  const [activeTab, setActiveTab] = useState<AppTab>('receipt');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Live Firestore states
-  const [employees, setEmployees] = useState<Employee[]>([]);
-  const [materials, setMaterials] = useState<Material[]>([]);
-  const [materialIssues, setMaterialIssues] = useState<MaterialIssue[]>([]);
-  const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
+  // Live Firestore states (Diesel + Equipment + Users only; legacy Material docs remain untouched in Firestore)
   const [mappings, setMappings] = useState<EquipmentVehicleMapping[]>([]);
   const [dieselLedgers, setDieselLedgers] = useState<DieselLedger[]>([]);
   const [dieselStockEntries, setDieselStockEntries] = useState<DieselStockEntry[]>([]);
   const [dieselIssues, setDieselIssues] = useState<DieselIssue[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
-  const [sharedTemplates, setSharedTemplates] = useState<SharedImportTemplate[]>([]);
+
+  // Strict Temporary In-Memory Session State (never persisted to localStorage — resets on refresh)
+  const [tempState, setTempState] = useState<TemporaryDieselState>(() =>
+    createEmptyTemporaryState('permanent')
+  );
 
   const clearStoreState = useCallback(() => {
-    setEmployees([]);
-    setMaterials([]);
-    setMaterialIssues([]);
-    setStockMovements([]);
     setMappings([]);
     setDieselLedgers([]);
     setDieselStockEntries([]);
     setDieselIssues([]);
     setUsersList([]);
-    setSharedTemplates([]);
+  }, []);
+
+  const clearTemporaryState = useCallback(() => {
+    setTempState(createEmptyTemporaryState('permanent'));
   }, []);
 
   const notify = useCallback((msg: { type: 'success' | 'error'; text: string }) => {
@@ -154,7 +139,6 @@ function AppShell() {
     setAuthError(null);
     try {
       const p = await ensureUserProfile(currentUser);
-      // Guard against stale async resolution after account switch or sign-out
       if (lastUidRef.current === currentUser.uid) {
         setProfile(p);
       }
@@ -183,11 +167,11 @@ function AppShell() {
       const nextUid = nextUser?.uid || null;
       lastUidRef.current = nextUid;
 
-      // Immediately clear previous user's profile and store data on any account transition
       if (prevUid !== nextUid || !nextUser) {
         setProfile(null);
         clearStoreState();
-        setActiveTab('dashboard');
+        clearTemporaryState();
+        setActiveTab('receipt');
       }
 
       setUser(nextUser);
@@ -196,11 +180,12 @@ function AppShell() {
       } else {
         setProfile(null);
         clearStoreState();
+        clearTemporaryState();
       }
       setAuthReady(true);
     });
     return unsub;
-  }, [loadProfile, clearStoreState]);
+  }, [loadProfile, clearStoreState, clearTemporaryState]);
 
   const isVerifiedUser = !!user?.emailVerified;
   const isBootstrappedMasterAdmin =
@@ -212,7 +197,6 @@ function AppShell() {
   const isApprovedStatus =
     !profile?.status || profile.status === 'approved';
   const isMasterAdmin = isMasterAdminRole(effectiveRole);
-  const canIssue = isOperatorOrAboveRole(effectiveRole);
   const canReadStore =
     authReady &&
     isVerifiedUser &&
@@ -236,7 +220,7 @@ function AppShell() {
     return [user.uid];
   }, [user?.uid, isMasterAdmin, effectiveRole, allowedOwnersKey, profile?.allowedOwnerUids]);
 
-  const dieselLedger = useMemo(() => {
+  const firestoreDieselLedger = useMemo(() => {
     if (!user?.uid || dieselLedgers.length === 0) return null;
     return (
       dieselLedgers.find((l) => l.id === user.uid || l.ownerUid === user.uid) ||
@@ -246,7 +230,7 @@ function AppShell() {
     );
   }, [dieselLedgers, user?.uid, isMasterAdmin]);
 
-  // Live Firestore subscriptions gated strictly on auth readiness, approved active staff profile, and UID scope
+  // Live Firestore subscriptions
   useEffect(() => {
     if (!canReadStore || !user || (!isMasterAdmin && authorizedOwnerUids.length === 0)) {
       clearStoreState();
@@ -271,46 +255,6 @@ function AppShell() {
         limit(maxLimit)
       );
     };
-
-    const unsubEmployees = onSnapshot(
-      buildScopedQuery('employees', 1000),
-      (snap) => {
-        setEmployees(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Employee, 'id'>) }))
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'employees')
-    );
-
-    const unsubMaterials = onSnapshot(
-      buildScopedQuery('materials', 2000),
-      (snap) => {
-        setMaterials(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Material, 'id'>) }))
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'materials')
-    );
-
-    const unsubMatIssues = onSnapshot(
-      buildScopedQuery('materialIssues', 2000),
-      (snap) => {
-        setMaterialIssues(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MaterialIssue, 'id'>) }))
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'materialIssues')
-    );
-
-    const unsubMovements = onSnapshot(
-      buildScopedQuery('stockMovements', 2000),
-      (snap) => {
-        setStockMovements(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StockMovement, 'id'>) }))
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'stockMovements')
-    );
 
     const unsubMappings = onSnapshot(
       buildScopedQuery('equipmentVehicles', 1000),
@@ -396,10 +340,6 @@ function AppShell() {
     );
 
     return () => {
-      unsubEmployees();
-      unsubMaterials();
-      unsubMatIssues();
-      unsubMovements();
       unsubMappings();
       unsubLedger();
       unsubDieselEntries();
@@ -407,36 +347,6 @@ function AppShell() {
     };
   }, [canReadStore, user, isMasterAdmin, authorizedOwnerUids, clearStoreState]);
 
-  // Shared Import Templates subscription (active Operator+ only; Viewer denied in Rules)
-  useEffect(() => {
-    if (!canReadStore || !canIssue) {
-      setSharedTemplates([]);
-      return;
-    }
-    const q = isMasterAdmin
-      ? query(collection(db, 'sharedImportTemplates'), limit(100))
-      : query(
-          collection(db, 'sharedImportTemplates'),
-          where('published', '==', true),
-          limit(100)
-        );
-    const unsubTemplates = onSnapshot(
-      q,
-      (snap) => {
-        setSharedTemplates(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<SharedImportTemplate, 'id'>),
-          }))
-        );
-      },
-      (err) =>
-        handleFirestoreError(err, OperationType.LIST, 'sharedImportTemplates')
-    );
-    return unsubTemplates;
-  }, [canReadStore, canIssue, isMasterAdmin]);
-
-  // Master Admin-only Users list subscription
   useEffect(() => {
     if (!canReadStore || !isMasterAdmin) {
       setUsersList([]);
@@ -451,6 +361,408 @@ function AppShell() {
     );
     return unsubUsers;
   }, [canReadStore, isMasterAdmin]);
+
+  const isTemporaryMode = tempState.sessionMode === 'temporary';
+  const hasTemporaryData = hasAnyTemporaryData(tempState);
+
+  const effectiveMappings = useMemo(
+    () =>
+      isTemporaryMode && tempState.mappingsActive ? tempState.mappings : mappings,
+    [isTemporaryMode, tempState.mappingsActive, tempState.mappings, mappings]
+  );
+
+  const effectiveDieselLedger = useMemo(
+    () =>
+      isTemporaryMode && tempState.dieselActive
+        ? tempState.dieselLedger
+        : firestoreDieselLedger,
+    [isTemporaryMode, tempState.dieselActive, tempState.dieselLedger, firestoreDieselLedger]
+  );
+
+  const effectiveDieselEntries = useMemo(
+    () =>
+      isTemporaryMode && tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries,
+    [isTemporaryMode, tempState.dieselActive, tempState.dieselStockEntries, dieselStockEntries]
+  );
+
+  const effectiveDieselIssues = useMemo(
+    () =>
+      isTemporaryMode && tempState.dieselActive ? tempState.dieselIssues : dieselIssues,
+    [isTemporaryMode, tempState.dieselActive, tempState.dieselIssues, dieselIssues]
+  );
+
+  const effectiveCreditNotes = useMemo(
+    () => (isTemporaryMode && tempState.dieselActive ? tempState.creditNotes : []),
+    [isTemporaryMode, tempState.dieselActive, tempState.creditNotes]
+  );
+
+  const actorInfo = useMemo(
+    () => ({
+      uid: user?.uid || 'local',
+      email: user?.email || '',
+    }),
+    [user?.uid, user?.email]
+  );
+
+  // Temporary 3-Sheet Workbook Upload Handler
+  const handleUploadDieselWorkbook = useCallback(
+    async (fileBuffer: ArrayBuffer, fileName: string) => {
+      const baseMaps = tempState.mappingsActive ? tempState.mappings : mappings;
+      const parsed = await inspectAndParseDieselWorkbook(
+        fileBuffer,
+        fileName,
+        actorInfo,
+        baseMaps
+      );
+
+      const mergedMaps =
+        parsed.discoveredMappings.length > 0
+          ? upsertMappingsInMemory(
+              baseMaps,
+              parsed.discoveredMappings.map((m) => ({
+                equipmentNumber: m.equipmentNumber,
+                vehicleNumber: m.vehicleNumber,
+                description: m.description,
+              })),
+              actorInfo.uid
+            ).mappings
+          : baseMaps;
+
+      setTempState({
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: parsed.ledger,
+        dieselStockEntries: parsed.receipts,
+        dieselIssues: parsed.issues,
+        creditNotes: parsed.creditNotes,
+        workbookSession: parsed.session,
+        mappingsActive: parsed.discoveredMappings.length > 0 || tempState.mappingsActive,
+        mappings: mergedMaps,
+      });
+
+      notify({
+        type: 'success',
+        text: `Loaded "${fileName}" into Temporary Session (${parsed.receipts.length} receipts, ${parsed.issues.length} issues, ${parsed.creditNotes.length} credit notes).`,
+      });
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings, actorInfo, notify]
+  );
+
+  // Temporary In-Memory Receipt CRUD
+  const handleTemporaryReceiptAdd = useCallback(
+    (input: {
+      transactionDate: string;
+      entryType: StockMovementType;
+      quantity: number;
+      supplier: string;
+      invoiceNumber: string;
+      remarks: string;
+    }) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = recordDieselStockInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        input,
+        actorInfo
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.availableBalance;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo]
+  );
+
+  const handleTemporaryReceiptUpdate = useCallback(
+    (
+      entryId: string,
+      updates: {
+        transactionDate: string;
+        quantity: number;
+        supplier: string;
+        invoiceNumber: string;
+        remarks: string;
+      }
+    ) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = updateDieselStockInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        entryId,
+        updates,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.availableBalance;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  const handleTemporaryReceiptDelete = useCallback(
+    (entryId: string) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = deleteDieselStockInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        entryId,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.availableBalance;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  // Temporary In-Memory Issue CRUD
+  const handleTemporaryIssueAdd = useCallback(
+    (input: {
+      transactionDate: string;
+      mapping: EquipmentVehicleMapping;
+      quantity: number;
+      meterReading: string;
+      remarks: string;
+    }) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = issueDieselInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        input,
+        actorInfo
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.balanceAfter;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo]
+  );
+
+  const handleTemporaryIssueUpdate = useCallback(
+    (
+      issueId: string,
+      updates: {
+        transactionDate: string;
+        mapping?: EquipmentVehicleMapping;
+        quantity: number;
+        meterReading: string;
+        remarks: string;
+      }
+    ) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = updateDieselIssueInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        issueId,
+        updates,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.balanceAfter;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  const handleTemporaryIssueDelete = useCallback(
+    (issueId: string) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const baseCns = tempState.dieselActive ? tempState.creditNotes : [];
+      const res = deleteDieselIssueInMemory(
+        baseEntries,
+        baseIssues,
+        baseCns,
+        issueId,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        dieselActive: true,
+        dieselLedger: res.ledger,
+        dieselStockEntries: res.entries,
+        dieselIssues: res.issues,
+      }));
+      return res.balanceAfter;
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  // Temporary Credit Note Effect Override
+  const handleCreditNoteEffectChange = useCallback(
+    (cnId: string, effect: CreditNoteEffect) => {
+      const baseEntries = tempState.dieselActive
+        ? tempState.dieselStockEntries
+        : dieselStockEntries;
+      const baseIssues = tempState.dieselActive ? tempState.dieselIssues : dieselIssues;
+      const res = updateCreditNoteEffectInMemory(
+        baseEntries,
+        baseIssues,
+        tempState.creditNotes,
+        cnId,
+        effect,
+        actorInfo.uid
+      );
+      setTempState((prev) => ({
+        ...prev,
+        creditNotes: res.creditNotes,
+        dieselLedger: res.ledger,
+      }));
+    },
+    [tempState, dieselStockEntries, dieselIssues, actorInfo.uid]
+  );
+
+  // Temporary Equipment-Vehicle Master CRUD
+  const handleTemporaryMappingAdd = useCallback(
+    (input: { equipmentNumber: string; vehicleNumber: string; description: string }) => {
+      const base = tempState.mappingsActive ? tempState.mappings : mappings;
+      const res = upsertMappingsInMemory(base, [input], actorInfo.uid);
+      if (res.conflicts.length > 0) {
+        throw new Error(res.conflicts[0]);
+      }
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        mappingsActive: true,
+        mappings: res.mappings,
+      }));
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings, actorInfo.uid]
+  );
+
+  const handleTemporaryMappingUpdate = useCallback(
+    (
+      item: EquipmentVehicleMapping,
+      updates: { equipmentNumber: string; vehicleNumber: string; description: string }
+    ) => {
+      const base = tempState.mappingsActive ? tempState.mappings : mappings;
+      const eq = updates.equipmentNumber.trim();
+      const veh = updates.vehicleNumber.trim();
+      const eqKey = normalizeCodeKey(eq);
+      const vehKey = normalizeCodeKey(veh);
+
+      if (
+        base.some(
+          (m) =>
+            m.id !== item.id &&
+            (normalizeCodeKey(m.equipmentNumber) === eqKey ||
+              normalizeCodeKey(m.vehicleNumber) === vehKey)
+        )
+      ) {
+        throw new Error(`Equipment "${eq}" or Vehicle "${veh}" is already paired.`);
+      }
+
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        mappingsActive: true,
+        mappings: base.map((m) =>
+          m.id === item.id
+            ? {
+                ...m,
+                equipmentNumber: eq,
+                vehicleNumber: veh,
+                equipmentKey: eqKey,
+                vehicleKey: vehKey,
+                description: updates.description.trim(),
+              }
+            : m
+        ),
+      }));
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings]
+  );
+
+  const handleTemporaryMappingDelete = useCallback(
+    (item: EquipmentVehicleMapping) => {
+      const base = tempState.mappingsActive ? tempState.mappings : mappings;
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        mappingsActive: true,
+        mappings: base.filter((m) => m.id !== item.id),
+      }));
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings]
+  );
+
+  const handleTemporaryMappingBulk = useCallback(
+    (rows: { equipmentNumber: string; vehicleNumber: string; description: string }[]) => {
+      const base = tempState.mappingsActive ? tempState.mappings : mappings;
+      const res = upsertMappingsInMemory(base, rows, actorInfo.uid);
+      setTempState((prev) => ({
+        ...prev,
+        sessionMode: 'temporary',
+        mappingsActive: true,
+        mappings: res.mappings,
+      }));
+      return {
+        created: res.created,
+        updated: res.updated,
+        conflicts: res.conflicts,
+      };
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings, actorInfo.uid]
+  );
 
   if (!isFirebaseConfigured || !authReady || !user || !profile || !canReadStore) {
     return (
@@ -471,13 +783,11 @@ function AppShell() {
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (item.masterAdminOnly && !isMasterAdmin) return false;
-    if (item.operatorOrAboveOnly && !canIssue) return false;
     return true;
   });
 
   const navigate = (tab: AppTab) => {
     if (tab === 'users' && !isMasterAdmin) return;
-    if (tab === 'import-backup' && !canIssue) return;
     setActiveTab(tab);
     setMobileMenuOpen(false);
   };
@@ -487,10 +797,19 @@ function AppShell() {
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-white border-r border-slate-200 z-30">
         <div className="h-16 px-5 border-b border-slate-200 flex items-center gap-3">
-          <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-8 h-8 rounded-lg shrink-0" />
-          <span className="font-display text-base font-bold text-slate-900 whitespace-nowrap truncate">
-            Manual Inventory
-          </span>
+          <img
+            src={`${import.meta.env.BASE_URL}icon.svg`}
+            alt="Diesel Management System"
+            className="w-8 h-8 rounded-lg shrink-0"
+          />
+          <div className="min-w-0">
+            <span className="font-display text-sm font-bold text-slate-900 block truncate">
+              Manual Inventory
+            </span>
+            <span className="text-[11px] font-medium text-blue-700 block truncate">
+              Diesel Management
+            </span>
+          </div>
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -502,7 +821,7 @@ function AppShell() {
                 key={item.id}
                 type="button"
                 onClick={() => navigate(item.id)}
-                className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-blue-700 text-white'
                     : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -538,12 +857,16 @@ function AppShell() {
         </div>
       </aside>
 
-      {/* Mobile Top Bar (compact 52px to obey <=15% sticky height cap) */}
+      {/* Mobile Top Bar (compact 52px) */}
       <header className="md:hidden sticky top-0 z-30 h-[52px] bg-white border-b border-slate-200 px-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Manual Inventory" className="w-7 h-7 rounded-lg shrink-0" />
+          <img
+            src={`${import.meta.env.BASE_URL}icon.svg`}
+            alt="Manual Inventory"
+            className="w-7 h-7 rounded-lg shrink-0"
+          />
           <span className="font-display text-sm font-bold text-slate-900 truncate whitespace-nowrap">
-            Manual Inventory
+            Diesel Management
           </span>
         </div>
 
@@ -565,7 +888,7 @@ function AppShell() {
         <div className="md:hidden fixed inset-0 z-50 bg-slate-900/50 flex justify-end">
           <div className="w-72 max-w-[85vw] bg-white h-full flex flex-col shadow-xl">
             <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-              <span className="font-display font-bold text-slate-900">Site Store Menu</span>
+              <span className="font-display font-bold text-slate-900">Diesel Menu</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -598,9 +921,9 @@ function AppShell() {
             </nav>
 
             <div className="p-4 border-t border-slate-200 space-y-3">
-              <div>
-                <p className="text-xs font-semibold text-slate-900 truncate">{profile.displayName}</p>
-                <p className="text-xs text-slate-500 truncate">
+              <div className="text-xs">
+                <p className="font-semibold text-slate-900">{profile.displayName}</p>
+                <p className="text-slate-500 truncate">
                   {formatRoleLabel(effectiveRole)} · {profile.email}
                 </p>
               </div>
@@ -610,180 +933,173 @@ function AppShell() {
                 className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 <LogOut className="w-4 h-4" />
-                <span>Sign Out</span>
+                Sign Out
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Main Content Area */}
-      <div className="flex-1 md:pl-64 flex flex-col min-w-0">
-        {/* Desktop Top Header */}
-        <header className="hidden md:flex h-16 bg-white border-b border-slate-200 px-6 items-center justify-between gap-8 sticky top-0 z-20">
-          <span className="text-sm font-semibold text-slate-800 whitespace-nowrap">
-            {NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'Dashboard'}
-          </span>
+      {/* Main Content */}
+      <div className="flex-1 md:pl-64 pb-20 md:pb-8">
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
+          {/* Permanent Cloud vs Temporary Excel Session Switcher */}
+          <div className="mb-4 rounded-xl border border-slate-200 bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 text-slate-700">
+              <Clock className="w-4 h-4 text-blue-700 shrink-0" />
+              <span>
+                <strong>{isTemporaryMode ? 'Temporary Excel Session' : 'Permanent Cloud Data'}</strong>
+                {isTemporaryMode
+                  ? ' — in-memory editing (resets on browser refresh; permanent Firestore untouched)'
+                  : ' — synced to Firestore by your account'}
+              </span>
+            </div>
 
-          <div className="flex items-center gap-4 text-xs text-slate-500 whitespace-nowrap">
-            <span>{formatRoleLabel(effectiveRole)}</span>
-            <span aria-hidden="true">·</span>
-            <span className="tabular-nums">
-              Diesel: <strong className="text-slate-900">{dieselLedger?.availableBalance ?? 0} L</strong>
-            </span>
-          </div>
-
-          {canIssue && (
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2">
+              {hasTemporaryData && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearTemporaryState();
+                    notify({
+                      type: 'success',
+                      text: 'Cleared temporary Excel session and returned to Permanent Cloud Data.',
+                    });
+                  }}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1 font-medium text-slate-700"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-blue-700" />
+                  <span>Reset Temporary</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => navigate('material-issue')}
-                className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                onClick={() =>
+                  setTempState((prev) => ({
+                    ...prev,
+                    sessionMode: prev.sessionMode === 'temporary' ? 'permanent' : 'temporary',
+                  }))
+                }
+                className={`min-h-[34px] inline-flex items-center rounded-lg px-3 py-1 font-semibold transition-colors ${
+                  isTemporaryMode
+                    ? 'bg-blue-700 text-white hover:bg-blue-800'
+                    : 'border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                }`}
               >
-                Quick Material Issue
+                {isTemporaryMode ? 'Switch to Permanent Data' : 'Switch to Temporary Mode'}
               </button>
             </div>
-          )}
-        </header>
+          </div>
 
-        {/* Global Notification Toast */}
-        {toast && (
-          <div className="px-4 sm:px-6 pt-4">
+          {toast && (
             <div
-              role="alert"
-              className={`rounded-xl border px-4 py-3 text-sm flex items-center justify-between gap-3 ${
+              role="status"
+              className={`mb-5 rounded-xl border p-3.5 text-sm flex items-start justify-between gap-3 ${
                 toast.type === 'success'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
                   : 'border-red-200 bg-red-50 text-red-900'
               }`}
             >
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-start gap-2.5">
                 {toast.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
                 ) : (
-                  <AlertCircle className="w-4 h-4 text-red-700 shrink-0" />
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
                 )}
-                <span className="break-words">{toast.text}</span>
+                <span>{toast.text}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setToast(null)}
-                className="p-1 rounded hover:bg-black/5 shrink-0"
+                className="text-slate-500 hover:text-slate-800"
                 aria-label="Dismiss notification"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-          </div>
-        )}
-
-        <main className="flex-1 p-4 sm:p-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
-          {activeTab === 'dashboard' && (
-            <DashboardView
-              materials={materials}
-              materialIssues={materialIssues}
-              dieselIssues={dieselIssues}
-              dieselLedger={dieselLedger}
-              employees={employees}
-              mappings={mappings}
-              role={effectiveRole}
-              onNavigate={navigate}
-            />
           )}
 
-          {activeTab === 'material-issue' && (
-            <MaterialIssueView
-              employees={employees}
-              materials={materials}
-              materialIssues={materialIssues}
+          {activeTab === 'receipt' && (
+            <ReceiptView
+              ledger={effectiveDieselLedger}
+              stockEntries={effectiveDieselEntries}
+              dieselIssues={effectiveDieselIssues}
+              creditNotes={effectiveCreditNotes}
               user={user}
               role={effectiveRole}
+              isTemporaryMode={isTemporaryMode}
+              onTemporaryAdd={handleTemporaryReceiptAdd}
+              onTemporaryUpdate={handleTemporaryReceiptUpdate}
+              onTemporaryDelete={handleTemporaryReceiptDelete}
               onNotify={notify}
             />
           )}
 
-          {activeTab === 'diesel' && (
+          {activeTab === 'issue' && (
             <DieselManagementView
-              mappings={mappings}
-              ledger={dieselLedger}
-              stockEntries={dieselStockEntries}
-              dieselIssues={dieselIssues}
+              mappings={effectiveMappings}
+              ledger={effectiveDieselLedger}
+              stockEntries={effectiveDieselEntries}
+              dieselIssues={effectiveDieselIssues}
+              creditNotes={effectiveCreditNotes}
               user={user}
               role={effectiveRole}
-              onGoToImport={() => {
-                setImportModuleHint('diesel');
-                navigate('import-backup');
-              }}
-              onNotify={notify}
-            />
-          )}
-
-          {activeTab === 'materials' && (
-            <MaterialMaster
-              materials={materials}
-              stockMovements={stockMovements}
-              user={user}
-              role={effectiveRole}
-              onGoToImport={() => {
-                setImportModuleHint('material_master');
-                navigate('import-backup');
-              }}
-              onNotify={notify}
-            />
-          )}
-
-          {activeTab === 'employees' && (
-            <EmployeeMaster
-              employees={employees}
-              user={user}
-              role={effectiveRole}
-              onGoToImport={() => {
-                setImportModuleHint('employees');
-                navigate('import-backup');
-              }}
+              isTemporaryMode={isTemporaryMode}
+              onTemporaryIssueAdd={handleTemporaryIssueAdd}
+              onTemporaryIssueUpdate={handleTemporaryIssueUpdate}
+              onTemporaryIssueDelete={handleTemporaryIssueDelete}
+              onGoToEquipmentMaster={() => navigate('equipment')}
+              onGoToReceipt={() => navigate('receipt')}
               onNotify={notify}
             />
           )}
 
           {activeTab === 'equipment' && (
             <EquipmentVehicleMaster
-              mappings={mappings}
+              mappings={effectiveMappings}
               user={user}
               role={effectiveRole}
-              onGoToImport={() => {
-                setImportModuleHint('equipment_vehicles');
-                navigate('import-backup');
+              isTemporaryMode={isTemporaryMode}
+              onTemporaryAdd={handleTemporaryMappingAdd}
+              onTemporaryUpdate={handleTemporaryMappingUpdate}
+              onTemporaryDelete={handleTemporaryMappingDelete}
+              onTemporaryBulkImport={handleTemporaryMappingBulk}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'data-download' && (
+            <DataDownloadView
+              workbookSession={tempState.workbookSession}
+              receipts={effectiveDieselEntries}
+              issues={effectiveDieselIssues}
+              creditNotes={effectiveCreditNotes}
+              mappings={effectiveMappings}
+              ledger={effectiveDieselLedger}
+              isTemporaryMode={isTemporaryMode}
+              role={effectiveRole}
+              onUploadWorkbook={handleUploadDieselWorkbook}
+              onClearTemporarySession={() => {
+                clearTemporaryState();
+                notify({
+                  type: 'success',
+                  text: 'Temporary Excel session cleared. Viewing Permanent Cloud Data.',
+                });
               }}
+              onCreditNoteEffectChange={handleCreditNoteEffectChange}
               onNotify={notify}
             />
           )}
 
           {activeTab === 'reports' && (
             <ReportsView
-              materials={materials}
-              materialIssues={materialIssues}
-              stockMovements={stockMovements}
-              dieselIssues={dieselIssues}
-            />
-          )}
-
-          {activeTab === 'import-backup' && canIssue && (
-            <DataImportBackupView
-              materials={materials}
-              employees={employees}
-              mappings={mappings}
-              materialIssues={materialIssues}
-              stockMovements={stockMovements}
-              dieselLedger={dieselLedger}
-              dieselLedgers={dieselLedgers}
-              dieselStockEntries={dieselStockEntries}
-              dieselIssues={dieselIssues}
-              usersList={usersList}
-              sharedTemplates={sharedTemplates}
-              user={user}
-              role={effectiveRole}
-              initialModule={importModuleHint}
-              onNotify={notify}
+              dieselLedger={effectiveDieselLedger}
+              dieselStockEntries={effectiveDieselEntries}
+              dieselIssues={effectiveDieselIssues}
+              creditNotes={effectiveCreditNotes}
+              mappings={effectiveMappings}
+              isTemporaryMode={isTemporaryMode}
+              hasTemporaryData={hasTemporaryData}
             />
           )}
 
@@ -798,7 +1114,7 @@ function AppShell() {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Navigation (compact 58px height) */}
+      {/* Mobile Fixed Bottom Navigation — 5 Primary Tabs */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe">
         <div className="grid grid-cols-5 h-[58px]">
           {MOBILE_BOTTOM_TABS.map((tab) => {
@@ -814,7 +1130,7 @@ function AppShell() {
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-[10px] leading-none">{tab.label}</span>
+                <span className="text-[10px] leading-none">{tab.mobileLabel}</span>
               </button>
             );
           })}

@@ -1125,7 +1125,7 @@ describe('Manual Inventory — Firestore Security Rules & UID Isolation Suite (1
     );
     await assertFails(opDb.doc(`materials/${OP1_MAT_ID}`).delete());
     await assertFails(opDb.doc('employees/emp_op1').delete());
-    await assertFails(opDb.doc('equipmentVehicles/eqv_op1').delete());
+    await assertFails(authedDb(testEnv, USERS.operator2).doc('equipmentVehicles/eqv_op1').delete());
     await assertFails(opDb.collection('users').limit(10).get());
   });
 
@@ -1478,16 +1478,26 @@ describe('Manual Inventory — Firestore Security Rules & UID Isolation Suite (1
 
   it('Test 10: Historical transaction immutability, bounded query limits, and negative diesel adjustment', async () => {
     const opDb = authedDb(testEnv, USERS.operator);
+    const admin2Db = authedDb(testEnv, USERS.admin2);
     const masterDb = authedDb(testEnv, USERS.master);
 
+    // Historical transaction updates remain immutable to ALL users including Master Admin
     await assertFails(masterDb.doc('materialIssues/mi_op1_hist_1').update({ quantity: 99 }));
-    await assertFails(masterDb.doc('materialIssues/mi_op1_hist_1').delete());
     await assertFails(masterDb.doc('stockMovements/mov_op1_hist_1').update({ quantityDelta: 999 }));
-    await assertFails(masterDb.doc('stockMovements/mov_op1_hist_1').delete());
     await assertFails(masterDb.doc('dieselIssues/di_op1_hist_1').update({ quantity: 1 }));
-    await assertFails(masterDb.doc('dieselIssues/di_op1_hist_1').delete());
     await assertFails(masterDb.doc('dieselStockEntries/dse_op1_init_1').update({ quantity: 999 }));
-    await assertFails(masterDb.doc('dieselStockEntries/dse_op1_init_1').delete());
+
+    // Non-Master-Admin roles (Admin, Operator, Viewer) CANNOT delete transaction history or ledgers
+    await assertFails(admin2Db.doc('materialIssues/mi_op1_hist_1').delete());
+    await assertFails(admin2Db.doc('stockMovements/mov_op1_hist_1').delete());
+    await assertFails(admin2Db.doc('dieselIssues/di_op1_hist_1').delete());
+    await assertFails(admin2Db.doc('dieselStockEntries/dse_op1_init_1').delete());
+    await assertFails(admin2Db.doc(`dieselLedger/${USERS.operator.uid}`).delete());
+    await assertFails(opDb.doc('materialIssues/mi_op1_hist_1').delete());
+    await assertFails(opDb.doc('stockMovements/mov_op1_hist_1').delete());
+    await assertFails(opDb.doc('dieselIssues/di_op1_hist_1').delete());
+    await assertFails(opDb.doc('dieselStockEntries/dse_op1_init_1').delete());
+    await assertFails(opDb.doc(`dieselLedger/${USERS.operator.uid}`).delete());
 
     // Bounded query limits succeed; over-limit fails
     await assertSucceeds(
@@ -1857,5 +1867,284 @@ describe('Manual Inventory — Firestore Security Rules & UID Isolation Suite (1
         updatedAt: mainData.updatedAt,
       })
     );
+  });
+
+  it('Test 15: Data Management — Master Admin-only operational cleanup deletes & user/template protection', async () => {
+    const masterDb = authedDb(testEnv, USERS.master);
+    const adminDb = authedDb(testEnv, USERS.admin);
+    const opDb = authedDb(testEnv, USERS.operator);
+    const viewerDb = authedDb(testEnv, USERS.viewerScoped);
+
+    // Master Admin can delete verified demo/operational records in Delete Demo Data / Delete All Main Data
+    await assertSucceeds(masterDb.doc('materialIssues/mi_op1_hist_1').delete());
+    await assertSucceeds(masterDb.doc('stockMovements/mov_op1_hist_1').delete());
+    await assertSucceeds(masterDb.doc('dieselIssues/di_op1_hist_1').delete());
+    await assertSucceeds(masterDb.doc('dieselStockEntries/dse_op1_init_1').delete());
+    await assertSucceeds(masterDb.doc(`dieselLedger/${USERS.operator.uid}`).delete());
+
+    // Nobody (not even Master Admin) can delete user accounts/profiles
+    await assertFails(masterDb.doc(`users/${USERS.operator.uid}`).delete());
+    await assertFails(adminDb.doc(`users/${USERS.operator.uid}`).delete());
+    await assertFails(opDb.doc(`users/${USERS.operator.uid}`).delete());
+    await assertFails(viewerDb.doc(`users/${USERS.operator.uid}`).delete());
+  });
+
+  it('Test 16: Individual/Batch Material deletion RBAC preserves isolation and blocks Operators/Viewers', async () => {
+    const masterDb = authedDb(testEnv, USERS.master);
+    const adminDb = authedDb(testEnv, USERS.admin);
+    const admin2Db = authedDb(testEnv, USERS.admin2);
+    const opDb = authedDb(testEnv, USERS.operator);
+    const viewerDb = authedDb(testEnv, USERS.viewerScoped);
+
+    // Operator and Viewer cannot delete permanent Firestore materials
+    await assertFails(opDb.doc(`materials/${OP1_MAT_ID}`).delete());
+    await assertFails(viewerDb.doc(`materials/${OP1_MAT_ID}`).delete());
+
+    // Out-of-scope Admin cannot delete another operator's material
+    await assertFails(adminDb.doc(`materials/${OP1_MAT_ID}`).delete());
+
+    // Scoped Admin2 CAN delete authorized operator material while legacy issue/movement history stays untouched
+    await assertSucceeds(admin2Db.doc(`materials/${OP1_MAT_ID}`).delete());
+
+    // Master Admin can delete any scoped or legacy material
+    await assertSucceeds(masterDb.doc(`materials/${OP2_MAT_ID}`).delete());
+    await assertSucceeds(masterDb.doc('materials/MAT_LEGACY_1').delete());
+  });
+
+  it('Test 17: Diesel Receipt & Issue Edit/Delete atomic ledger rules and Operator Equipment Master deletion', async () => {
+    const op1Db = authedDb(testEnv, USERS.operator);
+    const op2Db = authedDb(testEnv, USERS.operator2);
+    const viewerDb = authedDb(testEnv, USERS.viewerScoped);
+
+    const ledgerRef = op1Db.doc(`dieselLedger/${USERS.operator.uid}`);
+    const rcRef = op1Db.doc('dieselStockEntries/dse_op1_rc1');
+
+    // 1. Operator 1 records a Diesel Receipt (+300 L) with supplier & invoiceNumber
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        const nextBal = roundQty(l.availableBalance + 300);
+        tx.update(ledgerRef, {
+          openingStock: l.openingStock,
+          totalAdded: roundQty(l.totalAdded + 300),
+          totalIssued: l.totalIssued,
+          availableBalance: nextBal,
+          lastTxId: 'dse_op1_rc1',
+          lastOp: 'create',
+          lastTargetId: 'dse_op1_rc1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(rcRef, {
+          transactionDate: '2026-03-10',
+          entryType: 'addition',
+          quantity: 300,
+          balanceAfter: nextBal,
+          supplierOrRef: 'IOCL · INV-300',
+          supplier: 'IOCL',
+          invoiceNumber: 'INV-300',
+          remarks: 'Tanker delivery',
+          ownerUid: USERS.operator.uid,
+          performedByUid: USERS.operator.uid,
+          performedByEmail: USERS.operator.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // 2. Operator 1 edits the Receipt (300 -> 450 L) atomically -> availableBalance = 950
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        const delta = 450 - 300;
+        const nextBal = roundQty(l.availableBalance + delta);
+        tx.update(ledgerRef, {
+          openingStock: l.openingStock,
+          totalAdded: roundQty(l.totalAdded + delta),
+          availableBalance: nextBal,
+          lastTxId: 'upd_rc1',
+          lastOp: 'update',
+          lastTargetId: 'dse_op1_rc1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(rcRef, {
+          transactionDate: '2026-03-10',
+          quantity: 450,
+          balanceAfter: nextBal,
+          supplierOrRef: 'IOCL · INV-300R',
+          supplier: 'IOCL',
+          invoiceNumber: 'INV-300R',
+          remarks: 'Corrected tanker qty',
+          updatedAt: serverTimestamp(),
+          updatedByUid: USERS.operator.uid,
+          updatedByEmail: USERS.operator.email,
+        });
+      })
+    );
+
+    // Standalone receipt edit without atomic ledger update MUST fail
+    await assertFails(
+      rcRef.update({
+        quantity: 999,
+        balanceAfter: 1499,
+        updatedAt: serverTimestamp(),
+        updatedByUid: USERS.operator.uid,
+        updatedByEmail: USERS.operator.email,
+      })
+    );
+
+    // 3. Operator 1 issues 150 L Diesel -> availableBalance = 800
+    const diRef = op1Db.doc('dieselIssues/di_op1_tx1');
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        const nextBal = roundQty(l.availableBalance - 150);
+        tx.update(ledgerRef, {
+          totalIssued: roundQty(l.totalIssued + 150),
+          availableBalance: nextBal,
+          lastTxId: 'di_op1_tx1',
+          lastOp: 'create',
+          lastTargetId: 'di_op1_tx1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(diRef, {
+          transactionDate: '2026-03-11',
+          mappingId: 'eqv_op1',
+          equipmentNumber: 'EQ-101',
+          vehicleNumber: 'MH-12-AB-1001',
+          quantity: 150,
+          balanceAfter: nextBal,
+          meterReading: '1300 HRS',
+          remarks: 'Shift 1',
+          ownerUid: USERS.operator.uid,
+          issuedByUid: USERS.operator.uid,
+          issuedByEmail: USERS.operator.email,
+          createdAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // 4. Operator 1 edits the Issue (150 -> 200 L) -> availableBalance = 750
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        const delta = 200 - 150;
+        const nextBal = roundQty(l.availableBalance - delta);
+        tx.update(ledgerRef, {
+          totalIssued: roundQty(l.totalIssued + delta),
+          availableBalance: nextBal,
+          lastTxId: 'upd_di1',
+          lastOp: 'update',
+          lastTargetId: 'di_op1_tx1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(diRef, {
+          transactionDate: '2026-03-11',
+          mappingId: 'eqv_op1',
+          equipmentNumber: 'EQ-101',
+          vehicleNumber: 'MH-12-AB-1001',
+          quantity: 200,
+          balanceAfter: nextBal,
+          meterReading: '1310 HRS',
+          remarks: 'Shift 1 edited',
+          updatedAt: serverTimestamp(),
+          updatedByUid: USERS.operator.uid,
+          updatedByEmail: USERS.operator.email,
+        });
+      })
+    );
+
+    // 5. Operator 1 deletes Equipment Mapping eqv_op1 atomically with its index docs
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        tx.delete(op1Db.doc('equipmentVehicles/eqv_op1'));
+        tx.delete(op1Db.doc(`equipmentIndex/${USERS.operator.uid}__EQ_101`));
+        tx.delete(op1Db.doc(`vehicleIndex/${USERS.operator.uid}__MH_12_AB_1001`));
+      })
+    );
+
+    // Historical issue can STILL be edited while preserving historical equipmentNumber/vehicleNumber
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        const delta = 100 - 200;
+        const nextBal = roundQty(l.availableBalance - delta);
+        tx.update(ledgerRef, {
+          totalIssued: roundQty(l.totalIssued + delta),
+          availableBalance: nextBal,
+          lastTxId: 'upd_di2',
+          lastOp: 'update',
+          lastTargetId: 'di_op1_tx1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(diRef, {
+          transactionDate: '2026-03-11',
+          mappingId: 'eqv_op1',
+          equipmentNumber: 'EQ-101',
+          vehicleNumber: 'MH-12-AB-1001',
+          quantity: 100,
+          balanceAfter: nextBal,
+          meterReading: '1315 HRS',
+          remarks: 'Edited after master deletion',
+          updatedAt: serverTimestamp(),
+          updatedByUid: USERS.operator.uid,
+          updatedByEmail: USERS.operator.email,
+        });
+      })
+    );
+
+    // 6. Operator 2 & Viewer CANNOT edit/delete Operator 1 diesel records
+    await assertFails(op2Db.doc('dieselStockEntries/dse_op1_rc1').delete());
+    await assertFails(viewerDb.doc('dieselIssues/di_op1_tx1').delete());
+
+    // 7. Operator 1 deletes issue (+100 -> 950 L) and deletes receipt (-450 -> 500 L)
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        tx.update(ledgerRef, {
+          totalIssued: roundQty(l.totalIssued - 100),
+          availableBalance: roundQty(l.availableBalance + 100),
+          lastTxId: 'del_di1',
+          lastOp: 'delete',
+          lastTargetId: 'di_op1_tx1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.delete(diRef);
+      })
+    );
+
+    await assertSucceeds(
+      op1Db.runTransaction(async (tx) => {
+        const lSnap = await tx.get(ledgerRef);
+        const l = lSnap.data()!;
+        tx.update(ledgerRef, {
+          openingStock: l.openingStock,
+          totalAdded: roundQty(l.totalAdded - 450),
+          availableBalance: roundQty(l.availableBalance - 450),
+          lastTxId: 'del_rc1',
+          lastOp: 'delete',
+          lastTargetId: 'dse_op1_rc1',
+          updatedBy: USERS.operator.uid,
+          updatedAt: serverTimestamp(),
+        });
+        tx.delete(rcRef);
+      })
+    );
+
+    const finalLedgerSnap = await ledgerRef.get();
+    assert.equal(finalLedgerSnap.data()!.availableBalance, 500);
+    assert.equal(finalLedgerSnap.data()!.totalIssued, 0);
+    assert.equal(finalLedgerSnap.data()!.totalAdded, 0);
   });
 });

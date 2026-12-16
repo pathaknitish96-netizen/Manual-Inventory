@@ -18,6 +18,7 @@ export const SCHEMA_LIMITS = {
   LOCATION_MAX: 80,
   REMARKS_MAX: 300,
   SUPPLIER_MAX: 120,
+  INVOICE_MAX: 60,
   METER_MAX: 40,
   EMAIL_MAX: 200,
   ALLOWED_OWNERS_MAX: 10,
@@ -42,75 +43,6 @@ export interface UserProfile {
   updatedAt?: Timestamp;
 }
 
-export interface Employee {
-  id: string;
-  employeeCode: string;
-  employeeKey: string;
-  employeeName: string;
-  department: string;
-  ownerUid?: string;
-  createdBy: string;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
-}
-
-export interface Material {
-  id: string;
-  materialCode: string;
-  description: string;
-  uom: string;
-  storageLocation: string;
-  unitRate?: number;
-  openingStock: number;
-  currentStock: number;
-  lastTxId?: string;
-  ownerUid?: string;
-  createdBy: string;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
-}
-
-export interface MaterialIssue {
-  id: string;
-  transactionDate: string; // YYYY-MM-DD
-  employeeId: string;
-  employeeCode: string;
-  employeeName: string;
-  department: string;
-  materialId: string;
-  materialCode: string;
-  materialDescription: string;
-  uom: string;
-  quantity: number;
-  balanceAfter: number;
-  remarks: string;
-  ownerUid?: string;
-  issuedByUid: string;
-  issuedByEmail: string;
-  createdAt?: Timestamp;
-}
-
-export type StockMovementType = 'opening' | 'addition' | 'adjustment';
-
-export interface StockMovement {
-  id: string;
-  transactionDate: string;
-  materialId: string;
-  materialCode: string;
-  materialDescription: string;
-  uom: string;
-  movementType: StockMovementType;
-  quantityDelta: number;
-  previousStock: number;
-  newStock: number;
-  storageLocation: string;
-  remarks: string;
-  ownerUid?: string;
-  performedByUid: string;
-  performedByEmail: string;
-  createdAt?: Timestamp;
-}
-
 export interface EquipmentVehicleMapping {
   id: string;
   equipmentNumber: string;
@@ -124,6 +56,8 @@ export interface EquipmentVehicleMapping {
   updatedAt?: Timestamp;
 }
 
+export type StockMovementType = 'opening' | 'addition' | 'adjustment';
+
 export interface DieselLedger {
   id?: string;
   openingStock: number;
@@ -131,6 +65,8 @@ export interface DieselLedger {
   totalIssued: number;
   availableBalance: number;
   lastTxId?: string;
+  lastOp?: 'create' | 'update' | 'delete';
+  lastTargetId?: string;
   ownerUid?: string;
   updatedBy: string;
   updatedAt?: Timestamp;
@@ -143,11 +79,18 @@ export interface DieselStockEntry {
   quantity: number;
   balanceAfter: number;
   supplierOrRef: string;
+  supplier?: string;
+  invoiceNumber?: string;
   remarks: string;
+  entryLabel?: string;
+  sourceRowNumber?: number;
   ownerUid?: string;
   performedByUid: string;
   performedByEmail: string;
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  updatedByUid?: string;
+  updatedByEmail?: string;
 }
 
 export interface DieselIssue {
@@ -160,42 +103,65 @@ export interface DieselIssue {
   balanceAfter: number;
   meterReading: string;
   remarks: string;
+  entryLabel?: string;
+  sourceRowNumber?: number;
   ownerUid?: string;
   issuedByUid: string;
   issuedByEmail: string;
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  updatedByUid?: string;
+  updatedByEmail?: string;
 }
 
-export type ImportModuleKey =
-  | 'material_master'
-  | 'material_stock'
-  | 'diesel'
-  | 'employees'
-  | 'equipment_vehicles';
+export type CreditNoteEffect = 'deduction' | 'addition' | 'neutral';
 
-export interface SharedImportTemplate {
+export type CreditNoteMatchStatus = 'matched' | 'unmatched' | 'missing_reference';
+
+export interface DieselCreditNoteRecord {
   id: string;
-  name: string;
-  module: ImportModuleKey;
-  headerMode: 'row' | 'none';
-  headerRowIndex: number;
-  columns: {
-    colIndex: number;
-    headerText: string;
-    mappedTo: string;
-  }[];
-  options: {
-    defaultUom?: string;
-    defaultDepartment?: string;
-    stockMode?: 'opening' | 'addition';
-    dieselImportMode?: 'auto' | 'issue' | 'addition' | 'opening' | 'adjustment';
-    appendCustomToText?: boolean;
+  transactionDate: string;
+  creditNoteNumber: string;
+  linkedReceiptRef: string;
+  supplier: string;
+  quantity: number;
+  amount?: number;
+  effect: CreditNoteEffect;
+  signedQuantity: number;
+  formulaText?: string;
+  matchedReceiptId?: string;
+  matchStatus: CreditNoteMatchStatus;
+  remarks: string;
+  sourceRowNumber?: number;
+}
+
+export interface WorkbookSheetDetection {
+  canonicalName: 'RECEIPT' | 'ISSUE' | 'CREDIT NOTE';
+  actualSheetName: string | null;
+  found: boolean;
+  headerRowNumber: number | null;
+  rowCount: number;
+  detectedColumns: Record<string, string>;
+  missingRequiredFields: string[];
+  formulasFound: { cell: string; formula: string; result?: string | number }[];
+}
+
+export interface DieselWorkbookSession {
+  fileName: string;
+  uploadedAt: string;
+  sourceBuffer: ArrayBuffer;
+  sheets: {
+    receipt: WorkbookSheetDetection;
+    issue: WorkbookSheetDetection;
+    creditNote: WorkbookSheetDetection;
   };
-  published: boolean;
-  createdByUid: string;
-  createdByEmail: string;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  warnings: string[];
+  creditNotes: DieselCreditNoteRecord[];
+  openingBalance: number;
+  totalReceipts: number;
+  creditNoteAdjustment: number;
+  totalIssues: number;
+  closingBalance: number;
 }
 
 export type DateFilterMode = 'all' | 'single' | 'range' | 'month' | 'year';
@@ -210,14 +176,11 @@ export interface DateFilterState {
 }
 
 export type AppTab =
-  | 'dashboard'
-  | 'material-issue'
-  | 'diesel'
-  | 'materials'
-  | 'employees'
+  | 'receipt'
+  | 'issue'
   | 'equipment'
+  | 'data-download'
   | 'reports'
-  | 'import-backup'
   | 'users';
 
 export function isMasterAdminRole(role: UserRole): boolean {
@@ -246,4 +209,3 @@ export function formatRoleLabel(role: UserRole): string {
       return 'Pending Approval';
   }
 }
-

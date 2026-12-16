@@ -284,12 +284,14 @@ service cloud.firestore {
 
     function isValidDieselLedger(data, ledgerId) {
       return data.keys().hasAll(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'ownerUid', 'updatedBy', 'updatedAt']) &&
-        data.keys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'ownerUid', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'ownerUid', 'updatedBy', 'updatedAt']) &&
         data.openingStock is number && data.openingStock >= 0 &&
         data.totalAdded is number && data.totalAdded >= 0 &&
         data.totalIssued is number && data.totalIssued >= 0 &&
         data.availableBalance is number && data.availableBalance >= 0 &&
         (!('lastTxId' in data) || isValidId(data.lastTxId)) &&
+        (!('lastOp' in data) || data.lastOp in ['create', 'update', 'delete']) &&
+        (!('lastTargetId' in data) || isValidId(data.lastTargetId)) &&
         isValidId(data.ownerUid) &&
         data.ownerUid == ledgerId &&
         isValidId(data.updatedBy) &&
@@ -298,22 +300,27 @@ service cloud.firestore {
 
     function isValidDieselStockEntry(data) {
       return data.keys().hasAll(['transactionDate', 'entryType', 'quantity', 'balanceAfter', 'supplierOrRef', 'remarks', 'ownerUid', 'performedByUid', 'performedByEmail', 'createdAt']) &&
-        data.keys().hasOnly(['transactionDate', 'entryType', 'quantity', 'balanceAfter', 'supplierOrRef', 'remarks', 'ownerUid', 'performedByUid', 'performedByEmail', 'createdAt']) &&
+        data.keys().hasOnly(['transactionDate', 'entryType', 'quantity', 'balanceAfter', 'supplierOrRef', 'supplier', 'invoiceNumber', 'remarks', 'ownerUid', 'performedByUid', 'performedByEmail', 'createdAt', 'updatedAt', 'updatedByUid', 'updatedByEmail']) &&
         isDateString(data.transactionDate) &&
         data.entryType in ['opening', 'addition', 'adjustment'] &&
         data.quantity is number &&
         data.balanceAfter is number && data.balanceAfter >= 0 &&
         data.supplierOrRef is string && data.supplierOrRef.size() <= 120 &&
+        (!('supplier' in data) || (data.supplier is string && data.supplier.size() <= 120)) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 60)) &&
         data.remarks is string && data.remarks.size() <= 300 &&
         isValidId(data.ownerUid) &&
         isValidId(data.performedByUid) &&
         data.performedByEmail is string && data.performedByEmail.size() >= 3 && data.performedByEmail.size() <= 200 &&
-        data.createdAt is timestamp;
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        (!('updatedByUid' in data) || isValidId(data.updatedByUid)) &&
+        (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 200));
     }
 
     function isValidDieselIssue(data) {
       return data.keys().hasAll(['transactionDate', 'mappingId', 'equipmentNumber', 'vehicleNumber', 'quantity', 'balanceAfter', 'meterReading', 'remarks', 'ownerUid', 'issuedByUid', 'issuedByEmail', 'createdAt']) &&
-        data.keys().hasOnly(['transactionDate', 'mappingId', 'equipmentNumber', 'vehicleNumber', 'quantity', 'balanceAfter', 'meterReading', 'remarks', 'ownerUid', 'issuedByUid', 'issuedByEmail', 'createdAt']) &&
+        data.keys().hasOnly(['transactionDate', 'mappingId', 'equipmentNumber', 'vehicleNumber', 'quantity', 'balanceAfter', 'meterReading', 'remarks', 'ownerUid', 'issuedByUid', 'issuedByEmail', 'createdAt', 'updatedAt', 'updatedByUid', 'updatedByEmail']) &&
         isDateString(data.transactionDate) &&
         isValidId(data.mappingId) &&
         data.equipmentNumber is string && data.equipmentNumber.size() >= 1 && data.equipmentNumber.size() <= 40 &&
@@ -325,7 +332,10 @@ service cloud.firestore {
         isValidId(data.ownerUid) &&
         isValidId(data.issuedByUid) &&
         data.issuedByEmail is string && data.issuedByEmail.size() >= 3 && data.issuedByEmail.size() <= 200 &&
-        data.createdAt is timestamp;
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        (!('updatedByUid' in data) || isValidId(data.updatedByUid)) &&
+        (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 200));
     }
 
     function isValidTemplateColumn(col) {
@@ -724,7 +734,7 @@ service cloud.firestore {
           getAfter(/databases/$(database)/documents/materials/$(incoming().materialId)).data
         );
       allow update: if isValidId(issueId) && isOneTimeOwnershipStamp();
-      allow delete: if false;
+      allow delete: if isValidId(issueId) && isMasterAdmin();
     }
 
     function isValidExistingMatBeforeMovement(matBefore, data, isAdmin) {
@@ -806,7 +816,7 @@ service cloud.firestore {
               )
         );
       allow update: if isValidId(movementId) && isOneTimeOwnershipStamp();
-      allow delete: if false;
+      allow delete: if isValidId(movementId) && isMasterAdmin();
     }
 
     match /equipmentVehicles/{mappingId} {
@@ -842,7 +852,11 @@ service cloud.firestore {
       );
       allow delete: if isValidId(mappingId) && (
         isMasterAdmin() ||
-        (isAdminOrAbove() && ('ownerUid' in existing()) && canWriteOwner(existing().ownerUid))
+        (
+          isOperatorOrAbove() &&
+          ('ownerUid' in existing()) &&
+          canWriteOwner(existing().ownerUid)
+        )
       );
     }
 
@@ -1015,7 +1029,9 @@ service cloud.firestore {
       let data = incoming();
       let prev = existing();
       let issuePath = /databases/$(database)/documents/dieselIssues/$(data.lastTxId);
-      return data.diff(prev).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
+      return data.diff(prev).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        (!('lastOp' in data) || data.lastOp == 'create') &&
+        (!('lastTargetId' in data) || data.lastTargetId == data.lastTxId) &&
         data.availableBalance < prev.availableBalance &&
         data.availableBalance >= 0 &&
         data.totalIssued > prev.totalIssued &&
@@ -1028,10 +1044,156 @@ service cloud.firestore {
       let data = incoming();
       let prev = existing();
       let entryPath = /databases/$(database)/documents/dieselStockEntries/$(data.lastTxId);
-      return data.diff(prev).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'updatedBy', 'updatedAt']) &&
+      return data.diff(prev).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        (!('lastOp' in data) || data.lastOp == 'create') &&
+        (!('lastTargetId' in data) || data.lastTargetId == data.lastTxId) &&
         !exists(entryPath) &&
         existsAfter(entryPath) &&
         isValidDieselLedgerStockAfter(ledgerId, data, prev, getAfter(entryPath).data);
+    }
+
+    function isValidDieselLedgerStockEditAfter(ledgerId, data, prev, oldEntry, newEntry) {
+      let qtyDelta = newEntry.quantity - oldEntry.quantity;
+      return oldEntry.ownerUid == ledgerId &&
+        newEntry.ownerUid == ledgerId &&
+        oldEntry.entryType == newEntry.entryType &&
+        newEntry.balanceAfter == data.availableBalance &&
+        data.totalIssued == prev.totalIssued &&
+        absDiffLessThanEpsilon(data.availableBalance, prev.availableBalance + qtyDelta) &&
+        (
+          (
+            newEntry.entryType == 'opening' &&
+            newEntry.quantity > 0 &&
+            absDiffLessThanEpsilon(data.openingStock, prev.openingStock + qtyDelta) &&
+            data.totalAdded == prev.totalAdded
+          ) ||
+          (
+            newEntry.entryType == 'addition' &&
+            newEntry.quantity > 0 &&
+            data.openingStock == prev.openingStock &&
+            absDiffLessThanEpsilon(data.totalAdded, prev.totalAdded + qtyDelta)
+          ) ||
+          (
+            newEntry.entryType == 'adjustment' &&
+            newEntry.quantity != 0 &&
+            data.openingStock == prev.openingStock &&
+            absDiffLessThanEpsilon(
+              data.totalAdded,
+              prev.totalAdded + (newEntry.quantity >= 0 ? newEntry.quantity : 0) - (oldEntry.quantity >= 0 ? oldEntry.quantity : 0)
+            )
+          )
+        );
+    }
+
+    function isValidDieselLedgerStockEditTx(ledgerId) {
+      let data = incoming();
+      let prev = existing();
+      return ('lastOp' in data) && data.lastOp == 'update' &&
+        ('lastTargetId' in data) &&
+        data.diff(prev).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        exists(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)) &&
+        existsAfter(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)) &&
+        isValidDieselLedgerStockEditAfter(
+          ledgerId,
+          data,
+          prev,
+          get(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)).data,
+          getAfter(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)).data
+        );
+    }
+
+    function isValidDieselLedgerStockDeleteAfter(ledgerId, data, prev, oldEntry) {
+      return oldEntry.ownerUid == ledgerId &&
+        data.totalIssued == prev.totalIssued &&
+        absDiffLessThanEpsilon(data.availableBalance, prev.availableBalance - oldEntry.quantity) &&
+        (
+          (
+            oldEntry.entryType == 'opening' &&
+            absDiffLessThanEpsilon(data.openingStock, prev.openingStock - oldEntry.quantity) &&
+            data.totalAdded == prev.totalAdded
+          ) ||
+          (
+            oldEntry.entryType == 'addition' &&
+            data.openingStock == prev.openingStock &&
+            absDiffLessThanEpsilon(data.totalAdded, prev.totalAdded - oldEntry.quantity)
+          ) ||
+          (
+            oldEntry.entryType == 'adjustment' &&
+            data.openingStock == prev.openingStock &&
+            (
+              (oldEntry.quantity >= 0 && absDiffLessThanEpsilon(data.totalAdded, prev.totalAdded - oldEntry.quantity)) ||
+              (oldEntry.quantity < 0 && data.totalAdded == prev.totalAdded)
+            )
+          )
+        );
+    }
+
+    function isValidDieselLedgerStockDeleteTx(ledgerId) {
+      let data = incoming();
+      let prev = existing();
+      return ('lastOp' in data) && data.lastOp == 'delete' &&
+        ('lastTargetId' in data) &&
+        data.diff(prev).affectedKeys().hasOnly(['openingStock', 'totalAdded', 'totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        exists(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)) &&
+        !existsAfter(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)) &&
+        isValidDieselLedgerStockDeleteAfter(
+          ledgerId,
+          data,
+          prev,
+          get(/databases/$(database)/documents/dieselStockEntries/$(data.lastTargetId)).data
+        );
+    }
+
+    function isValidDieselLedgerIssueEditAfter(ledgerId, data, prev, oldIssue, newIssue) {
+      let qtyDelta = newIssue.quantity - oldIssue.quantity;
+      return oldIssue.ownerUid == ledgerId &&
+        newIssue.ownerUid == ledgerId &&
+        newIssue.balanceAfter == data.availableBalance &&
+        data.openingStock == prev.openingStock &&
+        data.totalAdded == prev.totalAdded &&
+        absDiffLessThanEpsilon(data.totalIssued, prev.totalIssued + qtyDelta) &&
+        absDiffLessThanEpsilon(data.availableBalance, prev.availableBalance - qtyDelta);
+    }
+
+    function isValidDieselLedgerIssueEditTx(ledgerId) {
+      let data = incoming();
+      let prev = existing();
+      return ('lastOp' in data) && data.lastOp == 'update' &&
+        ('lastTargetId' in data) &&
+        data.diff(prev).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        exists(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)) &&
+        existsAfter(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)) &&
+        isValidDieselLedgerIssueEditAfter(
+          ledgerId,
+          data,
+          prev,
+          get(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)).data,
+          getAfter(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)).data
+        );
+    }
+
+    function isValidDieselLedgerIssueDeleteAfter(ledgerId, data, prev, oldIssue) {
+      return oldIssue.ownerUid == ledgerId &&
+        data.openingStock == prev.openingStock &&
+        data.totalAdded == prev.totalAdded &&
+        absDiffLessThanEpsilon(data.totalIssued, prev.totalIssued - oldIssue.quantity) &&
+        absDiffLessThanEpsilon(data.availableBalance, prev.availableBalance + oldIssue.quantity);
+    }
+
+    function isValidDieselLedgerIssueDeleteTx(ledgerId) {
+      let data = incoming();
+      let prev = existing();
+      return ('lastOp' in data) && data.lastOp == 'delete' &&
+        ('lastTargetId' in data) &&
+        data.diff(prev).affectedKeys().hasOnly(['totalIssued', 'availableBalance', 'lastTxId', 'lastOp', 'lastTargetId', 'updatedBy', 'updatedAt']) &&
+        exists(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)) &&
+        !existsAfter(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)) &&
+        isValidDieselLedgerIssueDeleteAfter(
+          ledgerId,
+          data,
+          prev,
+          get(/databases/$(database)/documents/dieselIssues/$(data.lastTargetId)).data
+        );
     }
 
     match /dieselLedger/{ledgerId} {
@@ -1067,14 +1229,36 @@ service cloud.firestore {
         ('lastTxId' in incoming()) &&
         isValidDieselLedger(incoming(), ledgerId) &&
         canWriteOwner(ledgerId) &&
-        (isValidDieselLedgerIssueTx(ledgerId) || isValidDieselLedgerStockTx(ledgerId));
-      allow delete: if false;
+        (
+          isValidDieselLedgerIssueTx(ledgerId) ||
+          isValidDieselLedgerStockTx(ledgerId) ||
+          isValidDieselLedgerStockEditTx(ledgerId) ||
+          isValidDieselLedgerStockDeleteTx(ledgerId) ||
+          isValidDieselLedgerIssueEditTx(ledgerId) ||
+          isValidDieselLedgerIssueDeleteTx(ledgerId)
+        );
+      allow delete: if isValidId(ledgerId) && isMasterAdmin();
     }
 
     function isValidDieselStockEntryAfter(entryId, data, ledgerAfter) {
       return ledgerAfter.ownerUid == data.ownerUid &&
         ledgerAfter.lastTxId == entryId &&
         ledgerAfter.availableBalance == data.balanceAfter;
+    }
+
+    function isValidDieselStockEntryEditAfter(entryId, prevEntry, data, ledgerBefore, ledgerAfter) {
+      return ledgerAfter.ownerUid == prevEntry.ownerUid &&
+        ('lastOp' in ledgerAfter) && ledgerAfter.lastOp == 'update' &&
+        ('lastTargetId' in ledgerAfter) && ledgerAfter.lastTargetId == entryId &&
+        data.balanceAfter == ledgerAfter.availableBalance &&
+        absDiffLessThanEpsilon(ledgerAfter.availableBalance, ledgerBefore.availableBalance + (data.quantity - prevEntry.quantity));
+    }
+
+    function isValidDieselStockEntryDeleteAfter(entryId, prevEntry, ledgerBefore, ledgerAfter) {
+      return ledgerAfter.ownerUid == prevEntry.ownerUid &&
+        ('lastOp' in ledgerAfter) && ledgerAfter.lastOp == 'delete' &&
+        ('lastTargetId' in ledgerAfter) && ledgerAfter.lastTargetId == entryId &&
+        absDiffLessThanEpsilon(ledgerAfter.availableBalance, ledgerBefore.availableBalance - prevEntry.quantity);
     }
 
     match /dieselStockEntries/{entryId} {
@@ -1097,8 +1281,51 @@ service cloud.firestore {
           incoming(),
           getAfter(/databases/$(database)/documents/dieselLedger/$(incoming().ownerUid)).data
         );
-      allow update: if isValidId(entryId) && isOneTimeOwnershipStamp();
-      allow delete: if false;
+      allow update: if isValidId(entryId) && (
+        isOneTimeOwnershipStamp() ||
+        (
+          isVerified() &&
+          ('ownerUid' in existing()) &&
+          canWriteOwner(existing().ownerUid) &&
+          isValidDieselStockEntry(incoming()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().entryType == existing().entryType &&
+          incoming().performedByUid == existing().performedByUid &&
+          incoming().performedByEmail == existing().performedByEmail &&
+          incoming().createdAt == existing().createdAt &&
+          ('updatedByUid' in incoming()) && incoming().updatedByUid == request.auth.uid &&
+          ('updatedByEmail' in incoming()) && incoming().updatedByEmail == request.auth.token.email &&
+          ('updatedAt' in incoming()) && incoming().updatedAt == request.time &&
+          incoming().quantity != 0 &&
+          (incoming().entryType == 'adjustment' || incoming().quantity > 0) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['transactionDate', 'quantity', 'balanceAfter', 'supplierOrRef', 'supplier', 'invoiceNumber', 'remarks', 'updatedAt', 'updatedByUid', 'updatedByEmail']) &&
+          exists(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          existsAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          isValidDieselStockEntryEditAfter(
+            entryId,
+            existing(),
+            incoming(),
+            get(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data,
+            getAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data
+          )
+        )
+      );
+      allow delete: if isValidId(entryId) && (
+        isMasterAdmin() ||
+        (
+          isVerified() &&
+          ('ownerUid' in existing()) &&
+          canWriteOwner(existing().ownerUid) &&
+          exists(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          existsAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          isValidDieselStockEntryDeleteAfter(
+            entryId,
+            existing(),
+            get(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data,
+            getAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data
+          )
+        )
+      );
     }
 
     function isValidDieselIssueMapping(mapping, data) {
@@ -1114,6 +1341,22 @@ service cloud.firestore {
         ledgerAfter.availableBalance < ledgerBefore.availableBalance &&
         ledgerAfter.availableBalance >= 0 &&
         absDiffLessThanEpsilon(ledgerBefore.availableBalance - data.quantity, ledgerAfter.availableBalance);
+    }
+
+    function isValidDieselIssueEditLedgers(issueId, prevIssue, data, ledgerBefore, ledgerAfter) {
+      return ledgerAfter.ownerUid == prevIssue.ownerUid &&
+        ('lastOp' in ledgerAfter) && ledgerAfter.lastOp == 'update' &&
+        ('lastTargetId' in ledgerAfter) && ledgerAfter.lastTargetId == issueId &&
+        data.balanceAfter == ledgerAfter.availableBalance &&
+        ledgerAfter.availableBalance >= 0 &&
+        absDiffLessThanEpsilon(ledgerAfter.availableBalance, ledgerBefore.availableBalance - (data.quantity - prevIssue.quantity));
+    }
+
+    function isValidDieselIssueDeleteLedgers(issueId, prevIssue, ledgerBefore, ledgerAfter) {
+      return ledgerAfter.ownerUid == prevIssue.ownerUid &&
+        ('lastOp' in ledgerAfter) && ledgerAfter.lastOp == 'delete' &&
+        ('lastTargetId' in ledgerAfter) && ledgerAfter.lastTargetId == issueId &&
+        absDiffLessThanEpsilon(ledgerAfter.availableBalance, ledgerBefore.availableBalance + prevIssue.quantity);
     }
 
     match /dieselIssues/{issueId} {
@@ -1141,8 +1384,62 @@ service cloud.firestore {
           get(/databases/$(database)/documents/dieselLedger/$(incoming().ownerUid)).data,
           getAfter(/databases/$(database)/documents/dieselLedger/$(incoming().ownerUid)).data
         );
-      allow update: if isValidId(issueId) && isOneTimeOwnershipStamp();
-      allow delete: if false;
+      allow update: if isValidId(issueId) && (
+        isOneTimeOwnershipStamp() ||
+        (
+          isVerified() &&
+          ('ownerUid' in existing()) &&
+          canWriteOwner(existing().ownerUid) &&
+          isValidDieselIssue(incoming()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().issuedByUid == existing().issuedByUid &&
+          incoming().issuedByEmail == existing().issuedByEmail &&
+          incoming().createdAt == existing().createdAt &&
+          ('updatedByUid' in incoming()) && incoming().updatedByUid == request.auth.uid &&
+          ('updatedByEmail' in incoming()) && incoming().updatedByEmail == request.auth.token.email &&
+          ('updatedAt' in incoming()) && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['transactionDate', 'mappingId', 'equipmentNumber', 'vehicleNumber', 'quantity', 'balanceAfter', 'meterReading', 'remarks', 'updatedAt', 'updatedByUid', 'updatedByEmail']) &&
+          (
+            (
+              incoming().mappingId == existing().mappingId &&
+              incoming().equipmentNumber == existing().equipmentNumber &&
+              incoming().vehicleNumber == existing().vehicleNumber
+            ) ||
+            (
+              exists(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)) &&
+              isValidDieselIssueMapping(
+                get(/databases/$(database)/documents/equipmentVehicles/$(incoming().mappingId)).data,
+                incoming()
+              )
+            )
+          ) &&
+          exists(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          existsAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          isValidDieselIssueEditLedgers(
+            issueId,
+            existing(),
+            incoming(),
+            get(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data,
+            getAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data
+          )
+        )
+      );
+      allow delete: if isValidId(issueId) && (
+        isMasterAdmin() ||
+        (
+          isVerified() &&
+          ('ownerUid' in existing()) &&
+          canWriteOwner(existing().ownerUid) &&
+          exists(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          existsAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)) &&
+          isValidDieselIssueDeleteLedgers(
+            issueId,
+            existing(),
+            get(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data,
+            getAfter(/databases/$(database)/documents/dieselLedger/$(existing().ownerUid)).data
+          )
+        )
+      );
     }
 
     match /sharedImportTemplates/{templateId} {

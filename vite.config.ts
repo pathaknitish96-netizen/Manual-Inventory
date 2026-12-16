@@ -20,7 +20,7 @@ export default defineConfig(({command}) => {
           id: base,
           name: 'Manual Inventory',
           short_name: 'Manual Inv',
-          description: 'EPC site store management application for material inventory, material issue, diesel issue, employee records, and equipment-vehicle mapping.',
+          description: 'Diesel management application for diesel receipts, equipment issues, equipment-vehicle mapping, 3-sheet Excel processing, and diesel reports.',
           theme_color: '#1e40af',
           background_color: '#f8fafc',
           display: 'standalone',
