@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import ExcelJS from 'exceljs';
 import {
+  applyMappedDieselWorkbook,
   buildEquipmentMasterWorkbook,
   buildIssueDataWorkbook,
   buildReceiptDataWorkbook,
   buildThreeSheetTemplateWorkbook,
   buildUpdatedDieselWorkbook,
+  createEmptySessionRememberedMapping,
+  extractSessionRememberedMapping,
   inspectAndParseDieselWorkbook,
+  inspectDieselWorkbook,
   parseEquipmentExcelFile,
+  reInspectWithManualMapping,
 } from './dieselWorkbookProcessor';
 import {
   calculateDieselBalanceFormula,
@@ -452,5 +457,214 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     );
     assert.equal(delOpen.ledger.openingStock, 0);
     assert.equal(delOpen.availableBalance, 2150);
+  });
+
+  it('auto-detects Hindi/English synonyms, abbreviations, reordered & extra columns, non-row-1 headers, and custom worksheet names', async () => {
+    const wb = new ExcelJS.Workbook();
+
+    // Custom Hindi worksheet name, header on row 5, reordered columns + extra ignored column
+    const rWs = wb.addWorksheet('प्राप्ति_रजिस्टर');
+    rWs.getCell('A1').value = 'Monthly Diesel Statement';
+    rWs.getRow(5).values = [
+      'टिप्पणी',
+      'डीजल मात्रा',
+      'सप्लायर',
+      'Extra_Site_Ref',
+      'तारीख',
+      'चालान नंबर',
+    ];
+    rWs.getRow(6).values = [
+      'Opening stock',
+      2000,
+      'Tank Balance',
+      'IGNORED-COL',
+      '2026-04-01',
+      'OPEN-APR',
+    ];
+    rWs.getRow(7).values = [
+      'Tanker inward',
+      3000,
+      'BPCL Depot',
+      'IGNORED-COL',
+      '2026-04-03',
+      'CH-501',
+    ];
+
+    // Custom worksheet name matched by content, header on row 3, mixed English/Hindi synonyms
+    const iWs = wb.addWorksheet('Site_Dispatch_Out');
+    iWs.getRow(3).values = [
+      'Issued On',
+      'Machine ID',
+      'Reg No',
+      'Driver Shift',
+      'मात्रा',
+      'HMR',
+    ];
+    iWs.getRow(4).values = [
+      '2026-04-04',
+      'EX-401',
+      'MH-12-DT-4001',
+      'Morning',
+      250,
+      '3100 HRS',
+    ];
+    iWs.getRow(5).values = [
+      '2026-04-05',
+      'EX-402',
+      'MH-12-DT-4002',
+      'Evening',
+      150,
+      '1200 HRS',
+    ];
+
+    // Custom CN sheet name, header on row 2, abbreviated columns
+    const cWs = wb.addWorksheet('CN_Adj');
+    cWs.getRow(2).values = ['CN Date', 'CN No', 'Bill No', 'Type', 'Ltr', 'Reason'];
+    cWs.getRow(3).values = [
+      '2026-04-06',
+      'CN-APR-01',
+      'CH-501',
+      'Return Deduction',
+      -40,
+      'Short supply',
+    ];
+
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const preview = await inspectDieselWorkbook(buf, 'Bilingual_Site.xlsx');
+
+    assert.equal(preview.sheets.receipt.matchedSheetName, 'प्राप्ति_रजिस्टर');
+    assert.equal(preview.sheets.receipt.headerRowNumber, 5);
+    assert.equal(preview.sheets.receipt.missingRequiredFields.length, 0);
+    assert.equal(preview.sheets.receipt.validRowCount, 2);
+
+    assert.equal(preview.sheets.issue.matchedSheetName, 'Site_Dispatch_Out');
+    assert.equal(preview.sheets.issue.headerRowNumber, 3);
+    assert.equal(preview.sheets.issue.missingRequiredFields.length, 0);
+    assert.equal(preview.sheets.issue.validRowCount, 2);
+
+    assert.equal(preview.sheets.creditNote.matchedSheetName, 'CN_Adj');
+    assert.equal(preview.sheets.creditNote.headerRowNumber, 2);
+    assert.equal(preview.sheets.creditNote.validRowCount, 1);
+
+    const applied = await applyMappedDieselWorkbook(
+      preview.sourceBuffer,
+      preview.fileName,
+      preview.mappingConfig,
+      ACTOR,
+      []
+    );
+    assert.equal(applied.receipts[0].entryType, 'opening');
+    assert.equal(applied.receipts[1].invoiceNumber, 'CH-501');
+    assert.equal(applied.issues[0].quantity, 250);
+    assert.equal(applied.issues[1].equipmentNumber, 'EX-402');
+    assert.equal(applied.creditNotes[0].matchStatus, 'matched');
+    // Closing balance: 2000 + 3000 - 40 - 400 = 4560
+    assert.equal(applied.session.closingBalance, 4560);
+  });
+
+  it('never rejects unknown headers/sheets, surfaces row validation errors, supports manual mapping & session memory reuse, and exports using manual map', async () => {
+    const makeCustomWorkbook = async () => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Tab_Alpha');
+      ws.getCell('A1').value = 'Custom Site Sheet';
+      ws.getRow(6).values = ['Col_X', 'Col_Y', 'Col_Z', 'Col_W'];
+      ws.getRow(7).values = ['2026-05-01', 'EXC-900', 175, '500 HRS'];
+      ws.getRow(8).values = ['NOT-A-DATE', 'EXC-901', 120, '510 HRS']; // invalid date
+      ws.getRow(9).values = ['2026-05-02', 'EXC-902', 'bad-qty', '520 HRS']; // invalid qty
+      ws.getRow(10).values = ['2026-05-03', '', 90, '530 HRS']; // missing asset
+      return (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    };
+
+    const buf1 = await makeCustomWorkbook();
+    const initialPreview = await inspectDieselWorkbook(buf1, 'Unknown_Cols.xlsx');
+
+    // Never rejected; surfaced as uncertain for manual confirmation
+    assert.equal(initialPreview.hasUncertainty, true);
+    assert.deepEqual(initialPreview.worksheetNames, ['Tab_Alpha']);
+
+    // User maps Tab_Alpha -> ISSUE at Header Row 6 with Col_X..Col_W
+    const manualPreview = await reInspectWithManualMapping(
+      initialPreview.sourceBuffer,
+      initialPreview.fileName,
+      {
+        ...initialPreview.mappingConfig,
+        issue: {
+          sheetName: 'Tab_Alpha',
+          headerRowNumber: 6,
+          cols: {
+            date: 1,
+            equipment: 2,
+            quantity: 3,
+            meter: 4,
+          },
+        },
+      }
+    );
+
+    assert.equal(manualPreview.sheets.issue.missingRequiredFields.length, 0);
+    assert.equal(manualPreview.sheets.issue.validRowCount, 1);
+    // All 3 invalid rows reported explicitly by Excel row number — never silently guessed
+    assert.equal(manualPreview.sheets.issue.validationErrors.length, 3);
+    assert.equal(manualPreview.sheets.issue.validationErrors[0].rowNumber, 8);
+    assert.equal(manualPreview.sheets.issue.validationErrors[1].rowNumber, 9);
+    assert.equal(manualPreview.sheets.issue.validationErrors[2].rowNumber, 10);
+
+    // Confirm import and verify custom mapping works end-to-end including Updated Excel export
+    const applied = await applyMappedDieselWorkbook(
+      manualPreview.sourceBuffer,
+      manualPreview.fileName,
+      manualPreview.mappingConfig,
+      ACTOR,
+      []
+    );
+    assert.equal(applied.issues.length, 1);
+    assert.equal(applied.issues[0].equipmentNumber, 'EXC-900');
+    assert.equal(applied.issues[0].quantity, 175);
+
+    const { buffer: exportedBuf } = await buildUpdatedDieselWorkbook(
+      applied.session,
+      applied.receipts,
+      [
+        ...applied.issues,
+        {
+          id: 'new_iss_1',
+          transactionDate: '2026-05-05',
+          mappingId: 'm1',
+          equipmentNumber: 'EXC-905',
+          vehicleNumber: '',
+          quantity: 225,
+          balanceAfter: 0,
+          meterReading: '900 HRS',
+          remarks: '',
+          issuedByUid: ACTOR.uid,
+          issuedByEmail: ACTOR.email,
+        },
+      ],
+      applied.creditNotes
+    );
+    const exportWb = new ExcelJS.Workbook();
+    await exportWb.xlsx.load(exportedBuf);
+    const outSheet = exportWb.getWorksheet('Tab_Alpha')!;
+    assert.equal(outSheet.getCell('B8').value, 'EXC-905');
+    assert.equal(outSheet.getCell('C8').value, 225);
+
+    // Browser-session memory learns Tab_Alpha & Col_X..Col_W for repeated uploads in same session
+    const remembered = extractSessionRememberedMapping(
+      createEmptySessionRememberedMapping(),
+      manualPreview
+    );
+    const buf2 = await makeCustomWorkbook();
+    const repeatPreview = await inspectDieselWorkbook(
+      buf2,
+      'Repeat_Unknown_Cols.xlsx',
+      remembered
+    );
+
+    assert.equal(repeatPreview.sheets.issue.matchedSheetName, 'Tab_Alpha');
+    assert.equal(repeatPreview.sheets.issue.headerRowNumber, 6);
+    assert.equal(repeatPreview.sheets.issue.confidenceByField.date, 'remembered');
+    assert.equal(repeatPreview.sheets.issue.confidenceByField.equipment, 'remembered');
+    assert.equal(repeatPreview.sheets.issue.confidenceByField.quantity, 'remembered');
+    assert.equal(repeatPreview.sheets.issue.validRowCount, 1);
   });
 });

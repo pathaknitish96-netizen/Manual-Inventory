@@ -22,6 +22,7 @@ import {
   buildUpdatedDieselWorkbook,
 } from '../lib/dieselWorkbookProcessor';
 import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
+import { WorkbookMappingModal } from './WorkbookMappingModal';
 import {
   isOperatorOrAboveRole,
   SCHEMA_LIMITS,
@@ -32,7 +33,9 @@ import {
   type DieselStockEntry,
   type DieselWorkbookSession,
   type EquipmentVehicleMapping,
+  type UniversalWorkbookMappingConfig,
   type UserRole,
+  type WorkbookInspectionPreview,
 } from '../types/inventory';
 
 interface DataDownloadViewProps {
@@ -44,7 +47,16 @@ interface DataDownloadViewProps {
   ledger: DieselLedger | null;
   isTemporaryMode: boolean;
   role: UserRole;
-  onUploadWorkbook: (fileBuffer: ArrayBuffer, fileName: string) => Promise<void>;
+  onInspectWorkbook: (
+    fileBuffer: ArrayBuffer,
+    fileName: string
+  ) => Promise<WorkbookInspectionPreview>;
+  onReinspectWorkbook: (
+    fileBuffer: ArrayBuffer,
+    fileName: string,
+    mappingConfig: UniversalWorkbookMappingConfig
+  ) => Promise<WorkbookInspectionPreview>;
+  onConfirmMappedWorkbook: (preview: WorkbookInspectionPreview) => Promise<void>;
   onClearTemporarySession: () => void;
   onCreditNoteEffectChange: (cnId: string, effect: CreditNoteEffect) => void;
   onCreditNoteUpdate: (
@@ -85,7 +97,9 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
   ledger,
   isTemporaryMode,
   role,
-  onUploadWorkbook,
+  onInspectWorkbook,
+  onReinspectWorkbook,
+  onConfirmMappedWorkbook,
   onClearTemporarySession,
   onCreditNoteEffectChange,
   onCreditNoteUpdate,
@@ -96,6 +110,9 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [pendingPreview, setPendingPreview] = useState<WorkbookInspectionPreview | null>(null);
+  const [updatingMapping, setUpdatingMapping] = useState(false);
+  const [confirmingImport, setConfirmingImport] = useState(false);
 
   const [editingCn, setEditingCn] = useState<DieselCreditNoteRecord | null>(null);
   const [confirmDeleteCn, setConfirmDeleteCn] = useState<DieselCreditNoteRecord | null>(null);
@@ -186,11 +203,75 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
     setUploading(true);
     try {
       const buffer = await file.arrayBuffer();
-      await onUploadWorkbook(buffer, file.name);
+      const preview = await onInspectWorkbook(buffer, file.name);
+      setPendingPreview(preview);
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to parse Excel workbook.',
+        text: err instanceof Error ? err.message : 'Unable to read Excel workbook.',
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleUpdatePendingMapping = async (
+    nextConfig: UniversalWorkbookMappingConfig
+  ) => {
+    if (!pendingPreview) return;
+    setUpdatingMapping(true);
+    try {
+      const updated = await onReinspectWorkbook(
+        pendingPreview.sourceBuffer,
+        pendingPreview.fileName,
+        nextConfig
+      );
+      setPendingPreview(updated);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to refresh column preview.',
+      });
+    } finally {
+      setUpdatingMapping(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!pendingPreview) return;
+    setConfirmingImport(true);
+    try {
+      await onConfirmMappedWorkbook(pendingPreview);
+      setPendingPreview(null);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to import workbook.',
+      });
+    } finally {
+      setConfirmingImport(false);
+    }
+  };
+
+  const handleReopenMapping = async () => {
+    if (!workbookSession) return;
+    setUploading(true);
+    try {
+      const preview = workbookSession.mappingConfig
+        ? await onReinspectWorkbook(
+            workbookSession.sourceBuffer,
+            workbookSession.fileName,
+            workbookSession.mappingConfig
+          )
+        : await onInspectWorkbook(
+            workbookSession.sourceBuffer,
+            workbookSession.fileName
+          );
+      setPendingPreview(preview);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to reopen column mapping.',
       });
     } finally {
       setUploading(false);
@@ -510,12 +591,25 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
       {workbookSession && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Detected Worksheets &amp; Formula Structure
-            </h3>
-            <span className="text-xs text-slate-500 font-mono">
-              {workbookSession.fileName}
-            </span>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Detected Worksheets &amp; Formula Structure
+              </h3>
+              <span className="text-xs text-slate-500 font-mono">
+                {workbookSession.fileName}
+              </span>
+            </div>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => void handleReopenMapping()}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 text-xs font-semibold text-blue-800"
+              >
+                <Edit2 className="w-3.5 h-3.5" />
+                <span>Remap Columns</span>
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-sm">
@@ -998,6 +1092,18 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Universal Column Mapping & Preview Modal */}
+      {pendingPreview && (
+        <WorkbookMappingModal
+          preview={pendingPreview}
+          updating={updatingMapping}
+          confirming={confirmingImport}
+          onUpdateMapping={handleUpdatePendingMapping}
+          onConfirmImport={handleConfirmImport}
+          onCancel={() => !confirmingImport && setPendingPreview(null)}
+        />
       )}
     </div>
   );

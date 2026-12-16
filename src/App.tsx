@@ -34,7 +34,13 @@ import { ReceiptView } from './components/ReceiptView';
 import { ReportsView } from './components/ReportsView';
 import { UserManagement } from './components/UserManagement';
 import { normalizeCodeKey } from './lib/dateFilter';
-import { inspectAndParseDieselWorkbook } from './lib/dieselWorkbookProcessor';
+import {
+  applyMappedDieselWorkbook,
+  createEmptySessionRememberedMapping,
+  extractSessionRememberedMapping,
+  inspectDieselWorkbook,
+  reInspectWithManualMapping,
+} from './lib/dieselWorkbookProcessor';
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -69,9 +75,12 @@ import {
   type DieselLedger,
   type DieselStockEntry,
   type EquipmentVehicleMapping,
+  type SessionRememberedMapping,
   type StockMovementType,
+  type UniversalWorkbookMappingConfig,
   type UserProfile,
   type UserRole,
+  type WorkbookInspectionPreview,
 } from './types/inventory';
 
 const NAV_ITEMS: {
@@ -113,6 +122,10 @@ function AppShell() {
   // Strict Temporary In-Memory Session State (never persisted to localStorage — resets on refresh)
   const [tempState, setTempState] = useState<TemporaryDieselState>(() =>
     createEmptyTemporaryState('permanent')
+  );
+  // Browser-session-only remembered column/sheet mappings (memory-only, never saved permanently)
+  const [rememberedMappings, setRememberedMappings] = useState<SessionRememberedMapping>(() =>
+    createEmptySessionRememberedMapping()
   );
 
   const clearStoreState = useCallback(() => {
@@ -173,6 +186,7 @@ function AppShell() {
         setProfile(null);
         clearStoreState();
         clearTemporaryState();
+        setRememberedMappings(createEmptySessionRememberedMapping());
         setActiveTab('receipt');
       }
 
@@ -183,6 +197,7 @@ function AppShell() {
         setProfile(null);
         clearStoreState();
         clearTemporaryState();
+        setRememberedMappings(createEmptySessionRememberedMapping());
       }
       setAuthReady(true);
     });
@@ -408,13 +423,47 @@ function AppShell() {
     [user?.uid, user?.email]
   );
 
-  // Temporary 3-Sheet Workbook Upload Handler
-  const handleUploadDieselWorkbook = useCallback(
+  // Universal Workbook Inspection, Live Remapping & Confirmation Handlers
+  const handleInspectDieselWorkbook = useCallback(
     async (fileBuffer: ArrayBuffer, fileName: string) => {
       const baseMaps = tempState.mappingsActive ? tempState.mappings : mappings;
-      const parsed = await inspectAndParseDieselWorkbook(
+      return inspectDieselWorkbook(
         fileBuffer,
         fileName,
+        rememberedMappings,
+        undefined,
+        baseMaps
+      );
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings, rememberedMappings]
+  );
+
+  const handleReinspectDieselWorkbook = useCallback(
+    async (
+      fileBuffer: ArrayBuffer,
+      fileName: string,
+      mappingConfig: UniversalWorkbookMappingConfig
+    ) => {
+      const baseMaps = tempState.mappingsActive ? tempState.mappings : mappings;
+      return reInspectWithManualMapping(
+        fileBuffer,
+        fileName,
+        mappingConfig,
+        baseMaps
+      );
+    },
+    [tempState.mappingsActive, tempState.mappings, mappings]
+  );
+
+  const handleConfirmMappedWorkbook = useCallback(
+    async (preview: WorkbookInspectionPreview) => {
+      const baseMaps = tempState.mappingsActive ? tempState.mappings : mappings;
+      setRememberedMappings((prev) => extractSessionRememberedMapping(prev, preview));
+
+      const parsed = await applyMappedDieselWorkbook(
+        preview.sourceBuffer,
+        preview.fileName,
+        preview.mappingConfig,
         actorInfo,
         baseMaps
       );
@@ -446,7 +495,7 @@ function AppShell() {
 
       notify({
         type: 'success',
-        text: `Loaded "${fileName}" into Temporary Session (${parsed.receipts.length} receipts, ${parsed.issues.length} issues, ${parsed.creditNotes.length} credit notes).`,
+        text: `Loaded "${preview.fileName}" into Temporary Session (${parsed.receipts.length} receipts, ${parsed.issues.length} issues, ${parsed.creditNotes.length} credit notes).`,
       });
     },
     [tempState.mappingsActive, tempState.mappings, mappings, actorInfo, notify]
@@ -1153,7 +1202,9 @@ function AppShell() {
               ledger={effectiveDieselLedger}
               isTemporaryMode={isTemporaryMode}
               role={effectiveRole}
-              onUploadWorkbook={handleUploadDieselWorkbook}
+              onInspectWorkbook={handleInspectDieselWorkbook}
+              onReinspectWorkbook={handleReinspectDieselWorkbook}
+              onConfirmMappedWorkbook={handleConfirmMappedWorkbook}
               onClearTemporarySession={() => {
                 clearTemporaryState();
                 notify({

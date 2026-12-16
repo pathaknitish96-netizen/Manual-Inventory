@@ -135,6 +135,95 @@ export interface DieselCreditNoteRecord {
   sourceRowNumber?: number;
 }
 
+export type CanonicalSheetKey = 'receipt' | 'issue' | 'creditNote';
+
+export type ColumnMatchConfidence =
+  | 'exact'
+  | 'synonym'
+  | 'remembered'
+  | 'manual'
+  | 'missing';
+
+export interface SheetFieldDefinition {
+  key: string;
+  label: string;
+  required: boolean;
+  requiredGroup?: string;
+  hint?: string;
+}
+
+export interface SheetColumnOption {
+  colIndex: number;
+  colLetter: string;
+  headerText: string;
+  sampleValues: string[];
+}
+
+export interface SheetValidationIssue {
+  rowNumber: number;
+  message: string;
+  severity: 'error' | 'warning';
+}
+
+export interface SheetMappingConfig {
+  sheetName: string | null;
+  headerRowNumber: number;
+  cols: Record<string, number | null>;
+}
+
+export interface UniversalWorkbookMappingConfig {
+  receipt: SheetMappingConfig;
+  issue: SheetMappingConfig;
+  creditNote: SheetMappingConfig;
+}
+
+export interface SessionRememberedSheetHint {
+  preferredSheetNames: string[];
+  headerToField: Record<string, string>;
+  preferredHeaderRow?: number;
+}
+
+export type SessionRememberedMapping = Record<
+  CanonicalSheetKey,
+  SessionRememberedSheetHint
+>;
+
+export interface SheetMappingInspection {
+  canonicalName: 'RECEIPT' | 'ISSUE' | 'CREDIT NOTE';
+  sheetKey: CanonicalSheetKey;
+  matchedSheetName: string | null;
+  isSheetUncertain: boolean;
+  headerRowNumber: number;
+  detectedHeaderRowNumber: number | null;
+  availableColumns: SheetColumnOption[];
+  fieldMappings: Record<string, number | null>;
+  detectedColumnLabels: Record<string, string>;
+  confidenceByField: Record<string, ColumnMatchConfidence>;
+  missingRequiredFields: string[];
+  isUncertain: boolean;
+  totalCandidateRows: number;
+  validRowCount: number;
+  previewRows: { sourceRowNumber: number; values: Record<string, string | number> }[];
+  validationErrors: SheetValidationIssue[];
+  formulasFound: { cell: string; formula: string; result?: string | number }[];
+}
+
+export interface WorkbookInspectionPreview {
+  fileName: string;
+  sourceBuffer: ArrayBuffer;
+  worksheetNames: string[];
+  worksheetRowCounts: Record<string, number>;
+  sheets: {
+    receipt: SheetMappingInspection;
+    issue: SheetMappingInspection;
+    creditNote: SheetMappingInspection;
+  };
+  mappingConfig: UniversalWorkbookMappingConfig;
+  hasUncertainty: boolean;
+  totalValidationErrors: number;
+  totalValidRows: number;
+}
+
 export interface WorkbookSheetDetection {
   canonicalName: 'RECEIPT' | 'ISSUE' | 'CREDIT NOTE';
   actualSheetName: string | null;
@@ -150,6 +239,7 @@ export interface DieselWorkbookSession {
   fileName: string;
   uploadedAt: string;
   sourceBuffer: ArrayBuffer;
+  mappingConfig?: UniversalWorkbookMappingConfig;
   sheets: {
     receipt: WorkbookSheetDetection;
     issue: WorkbookSheetDetection;
