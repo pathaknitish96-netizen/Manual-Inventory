@@ -11,9 +11,12 @@ import {
   type DieselStockEntry,
   type DieselWorkbookSession,
   type EquipmentVehicleMapping,
+  type MatrixLayoutConfig,
+  type MatrixSummaryInfo,
   type SessionRememberedMapping,
   type SheetColumnOption,
   type SheetFieldDefinition,
+  type SheetFormatMode,
   type SheetMappingConfig,
   type SheetMappingInspection,
   type SheetValidationIssue,
@@ -1178,6 +1181,20 @@ function parseReceiptWorksheetRows(
       ? cellToString(row.getCell(cols.remarks).value).slice(0, SCHEMA_LIMITS.REMARKS_MAX)
       : '';
 
+    const combinedTypeCheck = [typeStr, invoiceNumber.toLowerCase(), remarks.toLowerCase()]
+      .join(' ')
+      .trim();
+    if (
+      /^(?:issue|issued|diesel issue|total issue|consumption|total consumption|closing balance|closing stock)$/.test(
+        typeStr.trim()
+      ) ||
+      combinedTypeCheck.includes('total issue') ||
+      combinedTypeCheck.includes('total consumption') ||
+      combinedTypeCheck.includes('closing balance')
+    ) {
+      continue;
+    }
+
     const isOpening =
       typeStr.includes('opening') ||
       typeStr.includes('ओपनिंग') ||
@@ -1386,6 +1403,637 @@ function parseIssueWorksheetRows(
   return { issues, discoveredMappings, previewRows, validationErrors, totalCandidateRows };
 }
 
+const MONTH_NAME_INDEX: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+function inferWorkbookMonthYear(
+  ws: ExcelJS.Worksheet,
+  fileName: string
+): { year: number; month: number } | null {
+  const candidates: string[] = [fileName, ws.name];
+  for (let r = 1; r <= Math.min(8, ws.rowCount || 8); r += 1) {
+    const row = ws.getRow(r);
+    for (let c = 1; c <= Math.min(20, ws.columnCount || 20); c += 1) {
+      const { value } = unwrapCellPrimitive(row.getCell(c).value);
+      if (value instanceof Date && !Number.isNaN(value.getTime())) {
+        return {
+          year: value.getUTCFullYear(),
+          month: value.getUTCMonth() + 1,
+        };
+      }
+      if (typeof value === 'number' && value > 20000 && value < 90000) {
+        const d = new Date(Math.round((value - 25569) * 86400 * 1000));
+        if (!Number.isNaN(d.getTime())) {
+          return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 };
+        }
+      }
+      const str = cellToString(row.getCell(c).value);
+      if (str) candidates.push(str);
+    }
+  }
+
+  for (const text of candidates) {
+    const monYearMatch = text.match(
+      /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[\-'’\s,]*(\d{2,4})\b/i
+    );
+    if (monYearMatch) {
+      const m = MONTH_NAME_INDEX[monYearMatch[1].toLowerCase()];
+      let y = Number(monYearMatch[2]);
+      if (y < 100) y += 2000;
+      if (m && y >= 2000 && y <= 2100) {
+        return { year: y, month: m };
+      }
+    }
+    const isoMonthMatch = text.match(/\b(20\d{2})[/\-](0?[1-9]|1[0-2])\b/);
+    if (isoMonthMatch) {
+      return { year: Number(isoMonthMatch[1]), month: Number(isoMonthMatch[2]) };
+    }
+  }
+  return null;
+}
+
+function parseMatrixDateCell(
+  raw: ExcelJS.CellValue,
+  inferredMonthYear: { year: number; month: number } | null
+): { isoDate: string; kind: 'calendar' | 'dayNumber' } | null {
+  const { value } = unwrapCellPrimitive(raw);
+  if (value === null || value === undefined) return null;
+
+  if (typeof value === 'number') {
+    if (value > 20000 && value < 90000) {
+      const iso = normalizeExcelDate(value, '');
+      return iso ? { isoDate: iso, kind: 'calendar' } : null;
+    }
+    if (Number.isInteger(value) && value >= 1 && value <= 31) {
+      const base = inferredMonthYear || {
+        year: Number(todayISO().slice(0, 4)),
+        month: Number(todayISO().slice(5, 7)),
+      };
+      return {
+        isoDate: `${base.year}-${String(base.month).padStart(2, '0')}-${String(value).padStart(2, '0')}`,
+        kind: 'dayNumber',
+      };
+    }
+    return null;
+  }
+
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return { isoDate: formatDateUTC(value), kind: 'calendar' };
+  }
+
+  const str = String(value).trim();
+  if (!str) return null;
+  if (/^\d{1,2}$/.test(str)) {
+    const day = Number(str);
+    if (day >= 1 && day <= 31) {
+      const base = inferredMonthYear || {
+        year: Number(todayISO().slice(0, 4)),
+        month: Number(todayISO().slice(5, 7)),
+      };
+      return {
+        isoDate: `${base.year}-${String(base.month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+        kind: 'dayNumber',
+      };
+    }
+    return null;
+  }
+
+  // Only treat explicit date strings as dates (ignore totals/headers/plain text)
+  if (
+    /^\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2}/.test(str) ||
+    /^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(str) ||
+    /^\d{1,2}[/\-.\s][a-zA-Z]{3,}[/\-.\s]\d{2,4}$/.test(str) ||
+    /^\d{1,2}[/\-.\s](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(str)
+  ) {
+    const dMonNoYear = str.match(/^(\d{1,2})[/\-.\s](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*$/i);
+    if (dMonNoYear) {
+      const day = Number(dMonNoYear[1]);
+      const m = MONTH_NAME_INDEX[dMonNoYear[2].toLowerCase()];
+      const y = inferredMonthYear?.year || Number(todayISO().slice(0, 4));
+      if (m && day >= 1 && day <= 31) {
+        return {
+          isoDate: `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          kind: 'calendar',
+        };
+      }
+    }
+    const iso = normalizeExcelDate(str, '');
+    return iso ? { isoDate: iso, kind: 'calendar' } : null;
+  }
+
+  return null;
+}
+
+interface DetectedIssueMatrix {
+  config: MatrixLayoutConfig;
+  dateColumns: { colIndex: number; colLetter: string; isoDate: string }[];
+}
+
+function detectIssueMatrixLayout(
+  ws: ExcelJS.Worksheet,
+  fileName: string,
+  overrideMatrix?: MatrixLayoutConfig
+): DetectedIssueMatrix | null {
+  const inferredMonthYear = inferWorkbookMonthYear(ws, fileName);
+  const maxColScan = Math.min(80, Math.max(ws.columnCount || 0, 40));
+
+  const extractDateColsAtRow = (
+    r: number,
+    startCol = 5
+  ): {
+    cols: { colIndex: number; colLetter: string; isoDate: string }[];
+    calendarCount: number;
+    dayNumCount: number;
+  } => {
+    const row = ws.getRow(r);
+    const cols: { colIndex: number; colLetter: string; isoDate: string }[] = [];
+    let calendarCount = 0;
+    let dayNumCount = 0;
+
+    for (let c = startCol; c <= maxColScan; c += 1) {
+      const parsed = parseMatrixDateCell(row.getCell(c).value, inferredMonthYear);
+      if (parsed) {
+        cols.push({
+          colIndex: c,
+          colLetter: columnNumberToLetter(c),
+          isoDate: parsed.isoDate,
+        });
+        if (parsed.kind === 'calendar') calendarCount += 1;
+        else dayNumCount += 1;
+      }
+    }
+    return { cols, calendarCount, dayNumCount };
+  };
+
+  let dateRowNumber = overrideMatrix?.dateRowNumber ?? 0;
+  let dateColumns: { colIndex: number; colLetter: string; isoDate: string }[] = [];
+
+  if (overrideMatrix) {
+    const res = extractDateColsAtRow(
+      overrideMatrix.dateRowNumber,
+      Math.max(2, overrideMatrix.dateStartCol || 5)
+    );
+    dateColumns = res.cols;
+  } else {
+    const maxRowScan = Math.min(25, ws.rowCount || 25);
+    let bestScore = 0;
+    for (let r = 1; r <= maxRowScan; r += 1) {
+      const res = extractDateColsAtRow(r, 5);
+      const validDaySequence =
+        res.dayNumCount >= 10 &&
+        res.cols.every((c, idx) => idx === 0 || c.isoDate > res.cols[idx - 1].isoDate);
+      const qualifies = res.calendarCount >= 5 || validDaySequence;
+      if (!qualifies) continue;
+
+      // Strongly prefer calendar dates and specifically Row 5 when tied
+      const score =
+        res.calendarCount * 4 +
+        res.dayNumCount * 2 +
+        (r === 5 ? 3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        dateRowNumber = r;
+        dateColumns = res.cols;
+      }
+    }
+  }
+
+  if (!dateRowNumber || dateColumns.length === 0) {
+    return null;
+  }
+
+  const dateStartCol = dateColumns[0].colIndex;
+  const dateEndCol = dateColumns[dateColumns.length - 1].colIndex;
+
+  if (overrideMatrix) {
+    return {
+      config: {
+        dateRowNumber,
+        dateStartCol,
+        dateEndCol,
+        descriptionCol: overrideMatrix.descriptionCol,
+        equipmentVehicleCol: overrideMatrix.equipmentVehicleCol,
+        equipmentCodeCol: overrideMatrix.equipmentCodeCol,
+      },
+      dateColumns,
+    };
+  }
+
+  // Detect Col B (Description), Col C (Equipment No/Vehicle No), Col D (Equipment Code)
+  // within metadata columns 1..(dateStartCol - 1). Default strictly to B=2, C=3, D=4 for Dec-26 matrix.
+  let descriptionCol: number | null = dateStartCol > 2 ? 2 : null;
+  let equipmentVehicleCol: number | null = dateStartCol > 3 ? 3 : null;
+  let equipmentCodeCol: number | null = dateStartCol > 4 ? 4 : null;
+
+  let foundDescByHeader = false;
+  let foundEqVehByHeader = false;
+  let foundEqCodeByHeader = false;
+
+  const headerScanStart = Math.max(1, dateRowNumber - 2);
+  const headerScanEnd = Math.min(ws.rowCount || dateRowNumber + 6, Math.max(dateRowNumber + 6, 12));
+
+  for (let r = headerScanStart; r <= headerScanEnd; r += 1) {
+    const row = ws.getRow(r);
+    for (let c = 1; c < dateStartCol; c += 1) {
+      const clean = normHeader(cellToString(row.getCell(c).value));
+      if (!clean) continue;
+
+      if (
+        !foundEqCodeByHeader &&
+        (clean === 'equipment code' ||
+          clean === 'eqpt code' ||
+          clean === 'eq code' ||
+          clean.includes('equipment code'))
+      ) {
+        equipmentCodeCol = c;
+        foundEqCodeByHeader = true;
+        continue;
+      }
+
+      if (
+        !foundEqVehByHeader &&
+        !clean.includes('code') &&
+        (clean === 'equipment no vehicle no' ||
+          clean === 'equipment no/vehicle no' ||
+          clean === 'equipment vehicle' ||
+          clean.includes('equipment no') ||
+          clean.includes('vehicle no'))
+      ) {
+        equipmentVehicleCol = c;
+        foundEqVehByHeader = true;
+        continue;
+      }
+
+      if (
+        !foundDescByHeader &&
+        (clean === 'description' ||
+          clean === 'particulars' ||
+          clean === 'equipment description' ||
+          clean === 'desc')
+      ) {
+        descriptionCol = c;
+        foundDescByHeader = true;
+      }
+    }
+  }
+
+  // Safeguard Requirement 10: never let equipmentCodeCol equal equipmentVehicleCol
+  if (equipmentCodeCol && equipmentCodeCol === equipmentVehicleCol) {
+    equipmentCodeCol = dateStartCol > 4 && equipmentVehicleCol !== 4 ? 4 : null;
+  }
+
+  return {
+    config: {
+      dateRowNumber,
+      dateStartCol,
+      dateEndCol,
+      descriptionCol,
+      equipmentVehicleCol,
+      equipmentCodeCol,
+    },
+    dateColumns,
+  };
+}
+
+const MATRIX_IGNORED_ROW_PATTERNS: RegExp[] = [
+  /\bopening\s*(?:balance|stock|qty)?\b/i,
+  /\breceipts?\b/i,
+  /\badditions?\b/i,
+  /\btotal\s*consumption\b/i,
+  /\btotal\s*issues?\b/i,
+  /\btotal\s*diesel\b/i,
+  /\bclosing\s*(?:balance|stock|qty)?\b/i,
+  /\bsub\s*[-]?\s*totals?\b/i,
+  /\bgrand\s*totals?\b/i,
+  /\bpage\s*totals?\b/i,
+  /\bnet\s*(?:total|balance)\b/i,
+  /\bcredit\s*notes?\b/i,
+  /\bbalance\s*[cb]\/f\b/i,
+  /\bcarry\s*forward\b/i,
+  /\bbrought\s*forward\b/i,
+];
+
+function isMatrixSummaryText(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (/^(?:total|totals|sub\s*total|issue|issues)$/i.test(clean)) return true;
+  return MATRIX_IGNORED_ROW_PATTERNS.some((re) => re.test(clean));
+}
+
+function isMatrixSubHeaderRow(
+  colA: string,
+  desc: string,
+  eqVeh: string,
+  eqCode: string
+): boolean {
+  const joined = [colA, desc, eqVeh, eqCode]
+    .map((s) => normHeader(s))
+    .filter(Boolean);
+  if (joined.length === 0) return false;
+  const headerMatches = joined.filter(
+    (s) =>
+      s === 'description' ||
+      s === 'sl no' ||
+      s === 'sr no' ||
+      s === 'equipment no vehicle no' ||
+      s === 'equipment code' ||
+      s === 'particulars' ||
+      s === 'unit'
+  );
+  return headerMatches.length >= 2;
+}
+
+function parseIssueMatrixCellValue(raw: ExcelJS.CellValue): {
+  kind: 'empty' | 'valid' | 'invalid';
+  qty?: number;
+  rawText?: string;
+} {
+  const { value } = unwrapCellPrimitive(raw);
+  if (value === null || value === undefined) return { kind: 'empty' };
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value === 0) return { kind: 'empty' };
+    if (value < 0) return { kind: 'invalid', rawText: String(value) };
+    return { kind: 'valid', qty: roundQty(value) };
+  }
+  const str = String(value).trim();
+  if (!str || /^[-—–]+$/.test(str) || /^(?:nil|na|n\/a|0+(?:\.0+)?)$/i.test(str)) {
+    return { kind: 'empty' };
+  }
+  const num = cellToNumber(raw);
+  if (num === null) {
+    return { kind: 'invalid', rawText: str };
+  }
+  if (num === 0) return { kind: 'empty' };
+  if (num < 0) return { kind: 'invalid', rawText: str };
+  return { kind: 'valid', qty: roundQty(num) };
+}
+
+function parseIssueMatrixRows(
+  ws: ExcelJS.Worksheet,
+  matrix: DetectedIssueMatrix,
+  actor: { uid: string; email: string },
+  existingMapByEq: Map<string, EquipmentVehicleMapping>,
+  existingMapByVeh: Map<string, EquipmentVehicleMapping>
+): {
+  issues: DieselIssue[];
+  discoveredMappings: EquipmentVehicleMapping[];
+  previewRows: { sourceRowNumber: number; values: Record<string, string | number> }[];
+  validationErrors: SheetValidationIssue[];
+  totalCandidateRows: number;
+  summary: MatrixSummaryInfo;
+} {
+  const issues: DieselIssue[] = [];
+  const discoveredMappings: EquipmentVehicleMapping[] = [];
+  const previewRows: { sourceRowNumber: number; values: Record<string, string | number> }[] = [];
+  const validationErrors: SheetValidationIssue[] = [];
+  const categoriesDetected: string[] = [];
+  const categorySet = new Set<string>();
+
+  let currentCategory = '';
+  let ignoredRowsCount = 0;
+  let totalCandidateRows = 0;
+  let totalQuantity = 0;
+
+  const {
+    dateRowNumber,
+    descriptionCol,
+    equipmentVehicleCol,
+    equipmentCodeCol,
+  } = matrix.config;
+
+  for (let r = dateRowNumber + 1; r <= ws.rowCount; r += 1) {
+    const row = ws.getRow(r);
+    const colA = cellToString(row.getCell(1).value);
+    const desc = descriptionCol ? cellToString(row.getCell(descriptionCol).value) : '';
+    const eqVehRaw = equipmentVehicleCol
+      ? cellToString(row.getCell(equipmentVehicleCol).value)
+      : '';
+    const eqCode = equipmentCodeCol
+      ? cellToString(row.getCell(equipmentCodeCol).value).slice(0, SCHEMA_LIMITS.CODE_MAX)
+      : '';
+
+    // Skip sub-header row if headers span rows below dateRowNumber
+    if (isMatrixSubHeaderRow(colA, desc, eqVehRaw, eqCode)) {
+      ignoredRowsCount += 1;
+      continue;
+    }
+
+    const dailyValues: { colIndex: number; colLetter: string; isoDate: string; qty: number }[] = [];
+    const invalidDailyCells: { colLetter: string; isoDate: string; rawText: string }[] = [];
+
+    for (const dCol of matrix.dateColumns) {
+      const parsed = parseIssueMatrixCellValue(row.getCell(dCol.colIndex).value);
+      if (parsed.kind === 'valid' && parsed.qty !== undefined) {
+        dailyValues.push({
+          colIndex: dCol.colIndex,
+          colLetter: dCol.colLetter,
+          isoDate: dCol.isoDate,
+          qty: parsed.qty,
+        });
+      } else if (parsed.kind === 'invalid' && parsed.rawText) {
+        invalidDailyCells.push({
+          colLetter: dCol.colLetter,
+          isoDate: dCol.isoDate,
+          rawText: parsed.rawText,
+        });
+      }
+    }
+
+    const rowHasAnyMeta = Boolean(colA || desc || eqVehRaw || eqCode);
+    if (!rowHasAnyMeta && dailyValues.length === 0 && invalidDailyCells.length === 0) {
+      continue;
+    }
+
+    // Ignore non-issue ledger rows, totals, subtotals, closing/opening balance rows
+    if (
+      isMatrixSummaryText(colA) ||
+      isMatrixSummaryText(desc) ||
+      isMatrixSummaryText(eqVehRaw) ||
+      isMatrixSummaryText(eqCode)
+    ) {
+      ignoredRowsCount += 1;
+      continue;
+    }
+
+    // Section heading detection: row with heading text and no Col C equipment & no daily quantities
+    if (
+      dailyValues.length === 0 &&
+      invalidDailyCells.length === 0 &&
+      !eqCode &&
+      (!eqVehRaw || eqVehRaw === desc || eqVehRaw === colA)
+    ) {
+      const heading = (desc || colA || eqVehRaw).trim();
+      if (heading && !/^\d+$/.test(heading)) {
+        currentCategory = heading;
+        if (!categorySet.has(heading)) {
+          categorySet.add(heading);
+          categoriesDetected.push(heading);
+        }
+      }
+      ignoredRowsCount += 1;
+      continue;
+    }
+
+    totalCandidateRows += 1;
+
+    if (!eqVehRaw) {
+      if (dailyValues.length > 0) {
+        validationErrors.push({
+          rowNumber: r,
+          severity: 'error',
+          message: `Row ${r}: Missing Equipment/Vehicle identifier in Column ${columnNumberToLetter(equipmentVehicleCol || 3)}.`,
+        });
+      } else {
+        ignoredRowsCount += 1;
+      }
+      continue;
+    }
+
+    for (const inv of invalidDailyCells) {
+      validationErrors.push({
+        rowNumber: r,
+        severity: 'error',
+        message: `Row ${r}, Col ${inv.colLetter} (${inv.isoDate}): Invalid quantity "${inv.rawText}".`,
+      });
+    }
+
+    if (dailyValues.length === 0) {
+      ignoredRowsCount += 1;
+      continue;
+    }
+
+    const split = splitCombinedEqVeh(eqVehRaw);
+    let eq = split.equipmentNumber;
+    let veh = split.vehicleNumber;
+
+    let matchedMap: EquipmentVehicleMapping | undefined;
+    if (eq) matchedMap = existingMapByEq.get(normalizeCodeKey(eq));
+    if (!matchedMap && veh) matchedMap = existingMapByVeh.get(normalizeCodeKey(veh));
+
+    if (!eq && matchedMap) eq = matchedMap.equipmentNumber;
+    if (!veh && matchedMap) veh = matchedMap.vehicleNumber;
+
+    if (eq && veh && !matchedMap) {
+      const eqK = normalizeCodeKey(eq);
+      const vehK = normalizeCodeKey(veh);
+      if (!existingMapByEq.has(eqK) && !existingMapByVeh.has(vehK)) {
+        matchedMap = {
+          id: generateId('tmp_eqv'),
+          equipmentNumber: eq.slice(0, SCHEMA_LIMITS.CODE_MAX),
+          vehicleNumber: veh.slice(0, SCHEMA_LIMITS.CODE_MAX),
+          equipmentKey: eqK,
+          vehicleKey: vehK,
+          description: desc.slice(0, SCHEMA_LIMITS.SHORT_DESC_MAX),
+          ownerUid: actor.uid,
+          createdBy: actor.uid,
+        };
+        existingMapByEq.set(eqK, matchedMap);
+        existingMapByVeh.set(vehK, matchedMap);
+        discoveredMappings.push(matchedMap);
+      }
+    }
+
+    const eqSafe = eq.slice(0, SCHEMA_LIMITS.CODE_MAX);
+    const vehSafe = veh.slice(0, SCHEMA_LIMITS.CODE_MAX);
+    const descSafe = desc.slice(0, SCHEMA_LIMITS.SHORT_DESC_MAX);
+    const remarksText = [
+      currentCategory,
+      descSafe,
+      eqCode ? `Code: ${eqCode}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, SCHEMA_LIMITS.REMARKS_MAX);
+
+    for (const d of dailyValues) {
+      totalQuantity = roundQty(totalQuantity + d.qty);
+      issues.push({
+        id: generateId('tmp_di'),
+        transactionDate: d.isoDate,
+        mappingId: matchedMap?.id || `tmp_asset_${generateId('map')}`,
+        equipmentNumber: eqSafe,
+        vehicleNumber: vehSafe,
+        equipmentCode: eqCode || undefined,
+        category: currentCategory || undefined,
+        assetDescription: descSafe || undefined,
+        quantity: d.qty,
+        balanceAfter: 0,
+        meterReading: '',
+        remarks: remarksText,
+        entryLabel: 'Issue',
+        sourceRowNumber: r,
+        ownerUid: actor.uid,
+        issuedByUid: actor.uid,
+        issuedByEmail: actor.email,
+      });
+
+      if (previewRows.length < 25) {
+        previewRows.push({
+          sourceRowNumber: r,
+          values: {
+            date: d.isoDate,
+            category: currentCategory || '—',
+            description: descSafe || '—',
+            equipment: eqSafe,
+            vehicle: vehSafe || '—',
+            equipmentCode: eqCode || '—',
+            quantity: d.qty,
+          },
+        });
+      }
+    }
+  }
+
+  const startDate = matrix.dateColumns[0]?.isoDate || '';
+  const endDate = matrix.dateColumns[matrix.dateColumns.length - 1]?.isoDate || '';
+  const dateRangeLabel = `${columnNumberToLetter(matrix.config.dateStartCol)}:${columnNumberToLetter(matrix.config.dateEndCol)}`;
+
+  return {
+    issues,
+    discoveredMappings,
+    previewRows,
+    validationErrors,
+    totalCandidateRows,
+    summary: {
+      dateRowNumber: matrix.config.dateRowNumber,
+      dateRangeLabel,
+      dateColumnsCount: matrix.dateColumns.length,
+      startDate,
+      endDate,
+      equipmentVehicleColLetter: columnNumberToLetter(equipmentVehicleCol || 3),
+      equipmentCodeColLetter: equipmentCodeCol ? columnNumberToLetter(equipmentCodeCol) : '—',
+      descriptionColLetter: descriptionCol ? columnNumberToLetter(descriptionCol) : '—',
+      categoriesDetected,
+      ignoredRowsCount,
+      totalQuantity,
+    },
+  };
+}
+
 function parseCreditNoteWorksheetRows(
   ws: ExcelJS.Worksheet,
   headerRowNumber: number,
@@ -1565,36 +2213,50 @@ function buildSheetInspection(
   parsedResult: {
     validRowCount: number;
     totalCandidateRows: number;
+    sheetTotalQuantity: number;
+    matrixSummary?: MatrixSummaryInfo;
     previewRows: { sourceRowNumber: number; values: Record<string, string | number> }[];
     validationErrors: SheetValidationIssue[];
   }
 ): SheetMappingInspection {
   const ws = config.sheetName ? workbook.getWorksheet(config.sheetName) : undefined;
+  const detectedFormat: SheetFormatMode = config.format || 'table';
   const availableColumns = ws
     ? extractAvailableColumns(ws, Math.max(1, config.headerRowNumber))
     : [];
 
   const detectedColumnLabels: Record<string, string> = {};
-  for (const [field, colIdx] of Object.entries(config.cols)) {
-    if (!colIdx || !ws) continue;
-    const raw = cellToString(ws.getRow(config.headerRowNumber).getCell(colIdx).value);
-    detectedColumnLabels[field] =
-      raw || `Column ${columnNumberToLetter(colIdx)}`;
+  if (detectedFormat === 'matrix' && config.matrixConfig) {
+    if (config.matrixConfig.equipmentVehicleCol) {
+      detectedColumnLabels.combinedEqVeh = `Col ${columnNumberToLetter(config.matrixConfig.equipmentVehicleCol)}`;
+    }
+    if (config.matrixConfig.descriptionCol) {
+      detectedColumnLabels.remarks = `Col ${columnNumberToLetter(config.matrixConfig.descriptionCol)}`;
+    }
+  } else {
+    for (const [field, colIdx] of Object.entries(config.cols)) {
+      if (!colIdx || !ws) continue;
+      const raw = cellToString(ws.getRow(config.headerRowNumber).getCell(colIdx).value);
+      detectedColumnLabels[field] =
+        raw || `Column ${columnNumberToLetter(colIdx)}`;
+    }
   }
 
-  const missingRequiredFields = ws
-    ? computeMissingRequiredFields(sheetKey, config.cols)
-    : [];
+  const missingRequiredFields =
+    !ws || detectedFormat === 'matrix'
+      ? []
+      : computeMissingRequiredFields(sheetKey, config.cols);
 
-  const hasLowConfidenceRequired = ws
-    ? SHEET_FIELD_DEFINITIONS[sheetKey].some((def) => {
-        if (!def.required) return false;
-        const mappedCol = config.cols[def.key];
-        if (!mappedCol) return false;
-        const conf = confidenceByField[def.key];
-        return conf === 'missing';
-      })
-    : false;
+  const hasLowConfidenceRequired =
+    ws && detectedFormat !== 'matrix'
+      ? SHEET_FIELD_DEFINITIONS[sheetKey].some((def) => {
+          if (!def.required) return false;
+          const mappedCol = config.cols[def.key];
+          if (!mappedCol) return false;
+          const conf = confidenceByField[def.key];
+          return conf === 'missing';
+        })
+      : false;
 
   const isUncertain =
     Boolean(ws) &&
@@ -1605,6 +2267,8 @@ function buildSheetInspection(
   return {
     canonicalName,
     sheetKey,
+    detectedFormat,
+    matrixSummary: parsedResult.matrixSummary,
     matchedSheetName: ws ? ws.name : null,
     isSheetUncertain,
     headerRowNumber: config.headerRowNumber,
@@ -1617,6 +2281,7 @@ function buildSheetInspection(
     isUncertain,
     totalCandidateRows: parsedResult.totalCandidateRows,
     validRowCount: parsedResult.validRowCount,
+    sheetTotalQuantity: parsedResult.sheetTotalQuantity,
     previewRows: parsedResult.previewRows,
     validationErrors: parsedResult.validationErrors,
     formulasFound,
@@ -1692,6 +2357,11 @@ export async function inspectDieselWorkbook(
     let bestWs: ExcelJS.Worksheet | null = null;
     let bestScore = 0;
     for (const ws of remaining) {
+      if (key === 'issue' && detectIssueMatrixLayout(ws, fileName)) {
+        bestWs = ws;
+        bestScore = 999;
+        break;
+      }
       const det = detectHeaderRowAndColumns(ws, key, rememberedMappings);
       const matchedFieldCount = Object.keys(det.cols).length;
       if (matchedFieldCount >= 2 && det.score >= 8 && det.score > bestScore) {
@@ -1701,10 +2371,20 @@ export async function inspectDieselWorkbook(
     }
     if (bestWs) {
       assignedSheetMap[key] = bestWs;
-      sheetUncertainMap[key] = true; // Tab name wasn't standard; prompt verification
+      sheetUncertainMap[key] = bestScore < 999; // Matrix is confident; tab guess prompts confirmation
       usedWorksheets.add(bestWs.name);
     }
   }
+
+  const detectedIssueMatrix = assignedSheetMap.issue
+    ? overrideConfig?.issue?.format === 'table'
+      ? null
+      : detectIssueMatrixLayout(
+          assignedSheetMap.issue,
+          fileName,
+          overrideConfig?.issue?.matrixConfig
+        )
+    : null;
 
   const buildConfigAndConfidence = (
     key: CanonicalSheetKey
@@ -1717,9 +2397,27 @@ export async function inspectDieselWorkbook(
     const ov = overrideConfig?.[key];
     if (!ws) {
       return {
-        config: { sheetName: null, headerRowNumber: 1, cols: {} },
+        config: { sheetName: null, headerRowNumber: 1, cols: {}, format: 'table' },
         confidenceByField: {},
         detectedHeaderRowNumber: null,
+      };
+    }
+
+    if (key === 'issue' && detectedIssueMatrix) {
+      return {
+        config: {
+          sheetName: ws.name,
+          headerRowNumber: detectedIssueMatrix.config.dateRowNumber,
+          cols: {},
+          format: 'matrix',
+          matrixConfig: detectedIssueMatrix.config,
+        },
+        confidenceByField: {
+          date: 'exact',
+          quantity: 'exact',
+          combinedEqVeh: 'exact',
+        },
+        detectedHeaderRowNumber: detectedIssueMatrix.config.dateRowNumber,
       };
     }
 
@@ -1744,7 +2442,7 @@ export async function inspectDieselWorkbook(
       }
 
       return {
-        config: { sheetName: ws.name, headerRowNumber: headerRow, cols: mergedCols },
+        config: { sheetName: ws.name, headerRowNumber: headerRow, cols: mergedCols, format: 'table' },
         confidenceByField: confidence,
         detectedHeaderRowNumber: autoDet.headerRowNumber,
       };
@@ -1764,6 +2462,7 @@ export async function inspectDieselWorkbook(
         sheetName: ws.name,
         headerRowNumber: autoDet.headerRowNumber,
         cols,
+        format: 'table',
       },
       confidenceByField: confidence,
       detectedHeaderRowNumber: autoDet.headerRowNumber,
@@ -1791,15 +2490,28 @@ export async function inspectDieselWorkbook(
       )
     : { receipts: [], previewRows: [], validationErrors: [], totalCandidateRows: 0 };
 
+  let issueMatrixSummary: MatrixSummaryInfo | undefined;
   const iParsed = assignedSheetMap.issue
-    ? parseIssueWorksheetRows(
-        assignedSheetMap.issue,
-        iCfg.config.headerRowNumber,
-        iCfg.config.cols,
-        dummyActor,
-        eqMap,
-        vehMap
-      )
+    ? detectedIssueMatrix
+      ? (() => {
+          const mat = parseIssueMatrixRows(
+            assignedSheetMap.issue!,
+            detectedIssueMatrix,
+            dummyActor,
+            eqMap,
+            vehMap
+          );
+          issueMatrixSummary = mat.summary;
+          return mat;
+        })()
+      : parseIssueWorksheetRows(
+          assignedSheetMap.issue,
+          iCfg.config.headerRowNumber,
+          iCfg.config.cols,
+          dummyActor,
+          eqMap,
+          vehMap
+        )
     : {
         issues: [],
         discoveredMappings: [],
@@ -1828,6 +2540,23 @@ export async function inspectDieselWorkbook(
         hasAmbiguousPositiveCn: false,
       };
 
+  const receiptTotalQty = roundQty(
+    rParsed.receipts.reduce((s, r) => s + Number(r.quantity || 0), 0)
+  );
+  const issueTotalQty = roundQty(
+    iParsed.issues.reduce((s, i) => s + Number(i.quantity || 0), 0)
+  );
+  const cnTotalQty = roundQty(
+    cParsed.creditNotes.reduce((s, c) => s + Number(c.signedQuantity || 0), 0)
+  );
+
+  const previewReconcile = recomputeWorkbookReconciliation(
+    rParsed.receipts,
+    iParsed.issues,
+    cParsed.creditNotes,
+    'preview'
+  );
+
   const receiptInspection = buildSheetInspection(
     workbook,
     'receipt',
@@ -1842,6 +2571,7 @@ export async function inspectDieselWorkbook(
     {
       validRowCount: rParsed.receipts.length,
       totalCandidateRows: rParsed.totalCandidateRows,
+      sheetTotalQuantity: receiptTotalQty,
       previewRows: rParsed.previewRows,
       validationErrors: rParsed.validationErrors,
     }
@@ -1861,6 +2591,8 @@ export async function inspectDieselWorkbook(
     {
       validRowCount: iParsed.issues.length,
       totalCandidateRows: iParsed.totalCandidateRows,
+      sheetTotalQuantity: issueTotalQty,
+      matrixSummary: issueMatrixSummary,
       previewRows: iParsed.previewRows,
       validationErrors: iParsed.validationErrors,
     }
@@ -1878,6 +2610,7 @@ export async function inspectDieselWorkbook(
     {
       validRowCount: cParsed.creditNotes.length,
       totalCandidateRows: cParsed.totalCandidateRows,
+      sheetTotalQuantity: cnTotalQty,
       previewRows: cParsed.previewRows,
       validationErrors: cParsed.validationErrors,
     }
@@ -1919,6 +2652,7 @@ export async function inspectDieselWorkbook(
       issue: iCfg.config,
       creditNote: cCfg.config,
     },
+    summaryTotals: previewReconcile.summary,
     hasUncertainty,
     totalValidationErrors,
     totalValidRows,
@@ -2068,15 +2802,17 @@ export async function applyMappedDieselWorkbook(
     }
   }
 
-  // 2. ISSUE
+  // 2. ISSUE (Matrix or Conventional Table)
   const iCfg = mappingConfig.issue;
   const iWs = iCfg.sheetName ? workbook.getWorksheet(iCfg.sheetName) : undefined;
   let issues: DieselIssue[] = [];
   let discoveredMappings: EquipmentVehicleMapping[] = [];
+  const issueFormat: SheetFormatMode = iCfg.format || 'table';
   const issueMeta: WorkbookSheetDetection = {
     canonicalName: 'ISSUE',
     actualSheetName: iWs ? iWs.name : null,
     found: Boolean(iWs),
+    detectedFormat: issueFormat,
     headerRowNumber: iWs ? iCfg.headerRowNumber : null,
     rowCount: 0,
     detectedColumns: {},
@@ -2086,6 +2822,37 @@ export async function applyMappedDieselWorkbook(
 
   if (!iWs) {
     warnings.push('Worksheet "ISSUE" was not found or excluded.');
+  } else if (issueFormat === 'matrix') {
+    const matrixDet = detectIssueMatrixLayout(iWs, fileName, iCfg.matrixConfig);
+    if (!matrixDet) {
+      warnings.push(`Could not detect daily date columns in "${iWs.name}" matrix.`);
+    } else {
+      issueMeta.detectedColumns = {
+        dateRow: `Row ${matrixDet.config.dateRowNumber} (${columnNumberToLetter(matrixDet.config.dateStartCol)}:${columnNumberToLetter(matrixDet.config.dateEndCol)})`,
+        equipmentVehicle: matrixDet.config.equipmentVehicleCol
+          ? `Col ${columnNumberToLetter(matrixDet.config.equipmentVehicleCol)}`
+          : 'Col C',
+        equipmentCode: matrixDet.config.equipmentCodeCol
+          ? `Col ${columnNumberToLetter(matrixDet.config.equipmentCodeCol)}`
+          : 'Col D',
+        description: matrixDet.config.descriptionCol
+          ? `Col ${columnNumberToLetter(matrixDet.config.descriptionCol)}`
+          : 'Col B',
+      };
+      const iRes = parseIssueMatrixRows(
+        iWs,
+        matrixDet,
+        actor,
+        existingMapByEq,
+        existingMapByVeh
+      );
+      issues = iRes.issues;
+      discoveredMappings = iRes.discoveredMappings;
+      issueMeta.rowCount = issues.length;
+      for (const v of iRes.validationErrors) {
+        warnings.push(`ISSUE ${v.message}`);
+      }
+    }
   } else {
     issueMeta.detectedColumns = buildLabelMap(iWs, iCfg.headerRowNumber, iCfg.cols);
     issueMeta.missingRequiredFields = computeMissingRequiredFields('issue', iCfg.cols);
@@ -2479,27 +3246,64 @@ export async function buildUpdatedDieselWorkbook(
     );
   }
 
-  const iTarget = resolveSheetWriteTarget(workbook, session, 'issue');
-  if (iTarget) {
-    const sorted = [...issues].sort((a, b) =>
-      a.transactionDate.localeCompare(b.transactionDate)
-    );
-    writeRowsPreservingSheetLayout(
-      iTarget.ws,
-      iTarget.headerRowNumber,
-      iTarget.cols,
-      sorted.map((i) => ({
-        date: i.transactionDate,
-        equipment: i.equipmentNumber,
-        vehicle: i.vehicleNumber || '',
-        combinedEqVeh: i.vehicleNumber
-          ? `${i.equipmentNumber} / ${i.vehicleNumber}`
-          : i.equipmentNumber,
-        quantity: i.quantity,
-        meter: i.meterReading || '',
-        remarks: i.remarks || '',
-      }))
-    );
+  const iCfg = session.mappingConfig?.issue;
+  if (iCfg?.format === 'matrix' && iCfg.matrixConfig) {
+    const iWs =
+      (iCfg.sheetName ? workbook.getWorksheet(iCfg.sheetName) : undefined) ||
+      matchWorksheetByCanonical(workbook.worksheets, 'issue').ws;
+    if (iWs) {
+      const matrixDet = detectIssueMatrixLayout(iWs, session.fileName, iCfg.matrixConfig);
+      if (matrixDet) {
+        const qtyByAssetDate = new Map<string, number>();
+        for (const iss of issues) {
+          const k = `${normalizeCodeKey(iss.equipmentNumber)}__${iss.transactionDate}`;
+          qtyByAssetDate.set(k, roundQty((qtyByAssetDate.get(k) || 0) + Number(iss.quantity || 0)));
+        }
+
+        const eqCol = matrixDet.config.equipmentVehicleCol || 3;
+        const descCol = matrixDet.config.descriptionCol || 2;
+        for (let r = matrixDet.config.dateRowNumber + 1; r <= iWs.rowCount; r += 1) {
+          const row = iWs.getRow(r);
+          const colA = cellToString(row.getCell(1).value);
+          const desc = cellToString(row.getCell(descCol).value);
+          const eqVeh = cellToString(row.getCell(eqCol).value);
+          if (!eqVeh || isMatrixSummaryText(colA) || isMatrixSummaryText(desc) || isMatrixSummaryText(eqVeh)) {
+            continue;
+          }
+          const eqKey = normalizeCodeKey(splitCombinedEqVeh(eqVeh).equipmentNumber);
+          for (const dCol of matrixDet.dateColumns) {
+            const cell = row.getCell(dCol.colIndex);
+            const unwrapped = unwrapCellPrimitive(cell.value);
+            if (unwrapped.formula) continue; // Preserve formula cells untouched
+            const updatedQty = qtyByAssetDate.get(`${eqKey}__${dCol.isoDate}`);
+            cell.value = updatedQty && updatedQty > 0 ? updatedQty : null;
+          }
+        }
+      }
+    }
+  } else {
+    const iTarget = resolveSheetWriteTarget(workbook, session, 'issue');
+    if (iTarget) {
+      const sorted = [...issues].sort((a, b) =>
+        a.transactionDate.localeCompare(b.transactionDate)
+      );
+      writeRowsPreservingSheetLayout(
+        iTarget.ws,
+        iTarget.headerRowNumber,
+        iTarget.cols,
+        sorted.map((i) => ({
+          date: i.transactionDate,
+          equipment: i.equipmentNumber,
+          vehicle: i.vehicleNumber || '',
+          combinedEqVeh: i.vehicleNumber
+            ? `${i.equipmentNumber} / ${i.vehicleNumber}`
+            : i.equipmentNumber,
+          quantity: i.quantity,
+          meter: i.meterReading || '',
+          remarks: i.remarks || '',
+        }))
+      );
+    }
   }
 
   const cTarget = resolveSheetWriteTarget(workbook, session, 'creditNote');

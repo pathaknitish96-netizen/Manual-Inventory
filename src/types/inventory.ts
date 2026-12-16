@@ -99,6 +99,9 @@ export interface DieselIssue {
   mappingId: string;
   equipmentNumber: string;
   vehicleNumber: string;
+  equipmentCode?: string;
+  category?: string;
+  assetDescription?: string;
   quantity: number;
   balanceAfter: number;
   meterReading: string;
@@ -165,10 +168,37 @@ export interface SheetValidationIssue {
   severity: 'error' | 'warning';
 }
 
+export type SheetFormatMode = 'table' | 'matrix';
+
+export interface MatrixLayoutConfig {
+  dateRowNumber: number;
+  dateStartCol: number;
+  dateEndCol: number;
+  descriptionCol: number | null;
+  equipmentVehicleCol: number | null;
+  equipmentCodeCol: number | null;
+}
+
+export interface MatrixSummaryInfo {
+  dateRowNumber: number;
+  dateRangeLabel: string;
+  dateColumnsCount: number;
+  startDate: string;
+  endDate: string;
+  equipmentVehicleColLetter: string;
+  equipmentCodeColLetter: string;
+  descriptionColLetter: string;
+  categoriesDetected: string[];
+  ignoredRowsCount: number;
+  totalQuantity: number;
+}
+
 export interface SheetMappingConfig {
   sheetName: string | null;
   headerRowNumber: number;
   cols: Record<string, number | null>;
+  format?: SheetFormatMode;
+  matrixConfig?: MatrixLayoutConfig;
 }
 
 export interface UniversalWorkbookMappingConfig {
@@ -191,6 +221,8 @@ export type SessionRememberedMapping = Record<
 export interface SheetMappingInspection {
   canonicalName: 'RECEIPT' | 'ISSUE' | 'CREDIT NOTE';
   sheetKey: CanonicalSheetKey;
+  detectedFormat: SheetFormatMode;
+  matrixSummary?: MatrixSummaryInfo;
   matchedSheetName: string | null;
   isSheetUncertain: boolean;
   headerRowNumber: number;
@@ -203,6 +235,7 @@ export interface SheetMappingInspection {
   isUncertain: boolean;
   totalCandidateRows: number;
   validRowCount: number;
+  sheetTotalQuantity: number;
   previewRows: { sourceRowNumber: number; values: Record<string, string | number> }[];
   validationErrors: SheetValidationIssue[];
   formulasFound: { cell: string; formula: string; result?: string | number }[];
@@ -219,6 +252,13 @@ export interface WorkbookInspectionPreview {
     creditNote: SheetMappingInspection;
   };
   mappingConfig: UniversalWorkbookMappingConfig;
+  summaryTotals: {
+    openingBalance: number;
+    totalReceipts: number;
+    creditNoteAdjustment: number;
+    totalIssues: number;
+    closingBalance: number;
+  };
   hasUncertainty: boolean;
   totalValidationErrors: number;
   totalValidRows: number;
@@ -228,6 +268,7 @@ export interface WorkbookSheetDetection {
   canonicalName: 'RECEIPT' | 'ISSUE' | 'CREDIT NOTE';
   actualSheetName: string | null;
   found: boolean;
+  detectedFormat?: SheetFormatMode;
   headerRowNumber: number | null;
   rowCount: number;
   detectedColumns: Record<string, string>;

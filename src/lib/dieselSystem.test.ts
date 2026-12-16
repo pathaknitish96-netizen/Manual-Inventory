@@ -667,4 +667,200 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(repeatPreview.sheets.issue.confidenceByField.quantity, 'remembered');
     assert.equal(repeatPreview.sheets.issue.validRowCount, 1);
   });
+
+  it('auto-detects 38-column Dec-26 Diesel Issue matrix (F:AJ Row 5 dates, Col B/C/D, categories), ignores summary/ledger rows, reconciles totals, and exports back to matrix', async () => {
+    const wb = new ExcelJS.Workbook();
+
+    // 1. RECEIPT sheet with header on row 11 + non-receipt ledger lines that must be ignored
+    const rWs = wb.addWorksheet('RECEIPT');
+    rWs.getCell('A1').value = 'DIESEL RECEIPT & STOCK LEDGER - DEC-26';
+    rWs.getRow(11).values = [
+      null,
+      'Date',
+      'Ref / Invoice No',
+      'Supplier',
+      'DESCRIPTION',
+      'Qty (Ltrs)',
+      'Remarks',
+    ];
+    rWs.getRow(12).values = [
+      null,
+      '2026-12-01',
+      'OB-DEC26',
+      'Tank Dip',
+      'Opening Balance',
+      5000,
+      'Opening Tank Stock',
+    ];
+    rWs.getRow(13).values = [
+      null,
+      '2026-12-03',
+      'IOCL-901',
+      'IndianOil',
+      'Receipt',
+      3000,
+      'Tanker Delivery',
+    ];
+    rWs.getRow(14).values = [
+      null,
+      '2026-12-10',
+      'ADD-902',
+      'IndianOil',
+      'Addition',
+      2000,
+      'Supplementary Tanker',
+    ];
+    // Summary/non-receipt lines that must NEVER be counted as receipts
+    rWs.getRow(15).values = [null, '2026-12-31', 'SUM-1', '', 'Issue', 620, ''];
+    rWs.getRow(16).values = [null, '2026-12-31', 'SUM-2', '', 'Total Consumption', 620, ''];
+    rWs.getRow(17).values = [null, '2026-12-31', 'SUM-3', '', 'Closing Balance', 9380, ''];
+
+    // 2. ISSUE sheet: 38 columns (A..AL), dates horizontally on Row 5 across F:AJ (Dec 1..31)
+    const iWs = wb.addWorksheet('ISSUE');
+    iWs.getCell('A1').value = 'DIESEL ISSUE CONSUMPTION MATRIX - DEC-26';
+    iWs.getRow(4).values = [
+      'Sl No',
+      'Description',
+      'Equipment No/Vehicle No',
+      'Equipment Code',
+      'Unit',
+    ];
+    const row5: (string | Date | null)[] = [
+      null,
+      'Description',
+      'Equipment No/Vehicle No',
+      'Equipment Code',
+      'Unit',
+    ];
+    for (let day = 1; day <= 31; day += 1) {
+      row5.push(new Date(Date.UTC(2026, 11, day))); // Col 6 (F) .. Col 36 (AJ)
+    }
+    row5.push('Total Consumption'); // Col 37 (AK)
+    row5.push('Remarks'); // Col 38 (AL)
+    iWs.getRow(5).values = row5;
+
+    // Tank summary / ledger header rows inside ISSUE sheet (must be ignored)
+    iWs.getRow(6).values = [null, 'Opening Balance', null, null, 'Ltr', 5000];
+    iWs.getRow(7).values = [null, 'Receipt', null, null, 'Ltr', 3000];
+    iWs.getRow(8).values = [null, 'Addition', null, null, 'Ltr', 2000];
+    iWs.getRow(9).values = [null, 'Closing Balance', null, null, 'Ltr', 9380];
+
+    // Section Heading 1: OWN EQUIPMENT
+    iWs.getRow(10).values = [null, 'OWN EQUIPMENT'];
+    // Col B=Description, Col C=KPTL/DW102, Col D=DW102; Day 1 (F=col 6)=120, Day 5 (J=col 10)=80, Day 2 dash
+    const asset1 = iWs.getRow(11);
+    asset1.getCell(1).value = 1;
+    asset1.getCell(2).value = 'Dump Truck';
+    asset1.getCell(3).value = 'KPTL/DW102';
+    asset1.getCell(4).value = 'DW102';
+    asset1.getCell(5).value = 'Ltr';
+    asset1.getCell(6).value = 120; // 2026-12-01
+    asset1.getCell(7).value = '-'; // Ignored dash
+    asset1.getCell(10).value = { formula: '50+30', result: 80 }; // 2026-12-05
+    asset1.getCell(37).value = { formula: 'SUM(F11:AJ11)', result: 200 };
+
+    // Subtotal row (must be ignored)
+    iWs.getRow(12).values = [null, 'Sub Total - OWN EQUIPMENT', null, null, 'Ltr', 120, null, null, null, 80];
+
+    // Section Heading 2: HIRED EQUIPMENT
+    iWs.getRow(13).values = [null, 'HIRED EQUIPMENT'];
+    const asset2 = iWs.getRow(14);
+    asset2.getCell(1).value = 2;
+    asset2.getCell(2).value = 'Hydraulic Excavator';
+    asset2.getCell(3).value = 'KPTL/EX201';
+    asset2.getCell(4).value = 'EX201';
+    asset2.getCell(5).value = 'Ltr';
+    asset2.getCell(15).value = 250; // 2026-12-10
+    asset2.getCell(37).value = { formula: 'SUM(F14:AJ14)', result: 250 };
+
+    // Section Heading 3: DG SETS
+    iWs.getRow(15).values = [null, 'DG SETS'];
+    const asset3 = iWs.getRow(16);
+    asset3.getCell(1).value = 3;
+    asset3.getCell(2).value = 'DG Set 125 KVA';
+    asset3.getCell(3).value = 'DG-125';
+    asset3.getCell(4).value = 'DG01';
+    asset3.getCell(5).value = 'Ltr';
+    asset3.getCell(20).value = 170; // 2026-12-15
+    asset3.getCell(37).value = { formula: 'SUM(F16:AJ16)', result: 170 };
+
+    // Grand Total / Total Consumption bottom row (must be ignored)
+    iWs.getRow(17).values = [null, 'Total Consumption', null, null, 'Ltr', 120, null, null, null, 80];
+
+    // 3. CREDIT NOTE sheet
+    const cWs = wb.addWorksheet('CREDIT NOTE');
+    cWs.getRow(1).values = ['Date', 'CN No', 'Invoice Ref', 'Type', 'Qty (L)'];
+    cWs.getRow(2).values = ['2026-12-12', 'CN-DEC-01', 'IOCL-901', 'Shortage Deduction', -20];
+
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const preview = await inspectDieselWorkbook(buf, 'Diesel Data Dec-26.xlsx');
+
+    // No manual mapping blockage or uncertainty!
+    assert.equal(preview.hasUncertainty, false);
+    assert.equal(preview.sheets.issue.detectedFormat, 'matrix');
+    assert.equal(preview.sheets.issue.missingRequiredFields.length, 0);
+    assert.equal(preview.sheets.issue.validRowCount, 4);
+    assert.equal(preview.sheets.issue.sheetTotalQuantity, 620);
+
+    const ms = preview.sheets.issue.matrixSummary!;
+    assert.equal(ms.dateRowNumber, 5);
+    assert.equal(ms.dateRangeLabel, 'F:AJ');
+    assert.equal(ms.dateColumnsCount, 31);
+    assert.equal(ms.startDate, '2026-12-01');
+    assert.equal(ms.endDate, '2026-12-31');
+    assert.equal(ms.equipmentVehicleColLetter, 'C');
+    assert.equal(ms.equipmentCodeColLetter, 'D');
+    assert.equal(ms.descriptionColLetter, 'B');
+    assert.deepEqual(ms.categoriesDetected, ['OWN EQUIPMENT', 'HIRED EQUIPMENT', 'DG SETS']);
+
+    // Pre-import totals: Opening(5000) + Receipts(5000) + CN(-20) - Issues(620) = 9360
+    assert.equal(preview.summaryTotals.openingBalance, 5000);
+    assert.equal(preview.summaryTotals.totalReceipts, 5000);
+    assert.equal(preview.summaryTotals.creditNoteAdjustment, -20);
+    assert.equal(preview.summaryTotals.totalIssues, 620);
+    assert.equal(preview.summaryTotals.closingBalance, 9360);
+
+    // Apply mapped workbook and verify individual generated issues & metadata
+    const applied = await applyMappedDieselWorkbook(
+      preview.sourceBuffer,
+      preview.fileName,
+      preview.mappingConfig,
+      ACTOR,
+      []
+    );
+    assert.equal(applied.receipts.length, 3); // Summary/Closing rows excluded from RECEIPT
+    assert.equal(applied.issues.length, 4);
+    assert.equal(applied.issues[0].transactionDate, '2026-12-01');
+    assert.equal(applied.issues[0].equipmentNumber, 'KPTL/DW102'); // NOT 'DW102'!
+    assert.equal(applied.issues[0].equipmentCode, 'DW102');
+    assert.equal(applied.issues[0].assetDescription, 'Dump Truck');
+    assert.equal(applied.issues[0].category, 'OWN EQUIPMENT');
+    assert.equal(applied.issues[0].vehicleNumber, ''); // never fabricated
+    assert.equal(applied.issues[0].quantity, 120);
+
+    assert.equal(applied.issues[1].transactionDate, '2026-12-05');
+    assert.equal(applied.issues[1].quantity, 80);
+    assert.equal(applied.issues[2].category, 'HIRED EQUIPMENT');
+    assert.equal(applied.issues[2].equipmentNumber, 'KPTL/EX201');
+    assert.equal(applied.issues[3].category, 'DG SETS');
+    assert.equal(applied.issues[3].equipmentNumber, 'DG-125');
+
+    // Edit an issue quantity (120 -> 145) and verify Updated Excel export writes to F11 while preserving AK11 formula & headings
+    const updatedIssues = applied.issues.map((iss, idx) =>
+      idx === 0 ? { ...iss, quantity: 145 } : iss
+    );
+    const { buffer: updatedMatrixBuf } = await buildUpdatedDieselWorkbook(
+      applied.session,
+      applied.receipts,
+      updatedIssues,
+      applied.creditNotes
+    );
+    const checkWb = new ExcelJS.Workbook();
+    await checkWb.xlsx.load(updatedMatrixBuf);
+    const outIssueWs = checkWb.getWorksheet('ISSUE')!;
+    assert.equal(outIssueWs.getCell('F11').value, 145);
+    assert.equal(outIssueWs.getCell('B10').value, 'OWN EQUIPMENT');
+    assert.equal((outIssueWs.getCell('AK11').value as { formula?: string }).formula, 'SUM(F11:AJ11)');
+  });
 });
+

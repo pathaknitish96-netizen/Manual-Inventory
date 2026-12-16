@@ -607,7 +607,7 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
                 className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 text-xs font-semibold text-blue-800"
               >
                 <Edit2 className="w-3.5 h-3.5" />
-                <span>Remap Columns</span>
+                <span>Preview / Adjust Import</span>
               </button>
             )}
           </div>
@@ -617,9 +617,10 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                   <th className="py-2.5 px-4">Expected Sheet</th>
                   <th className="py-2.5 px-4">Matched Tab</th>
+                  <th className="py-2.5 px-4">Format</th>
                   <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-4 text-right">Header Row</th>
-                  <th className="py-2.5 px-4 text-right">Parsed Rows</th>
+                  <th className="py-2.5 px-4 text-right">Header / Date Row</th>
+                  <th className="py-2.5 px-4 text-right">Generated Rows</th>
                   <th className="py-2.5 px-4">Detected Formulas</th>
                 </tr>
               </thead>
@@ -631,6 +632,13 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
                     </td>
                     <td className="py-2.5 px-4 font-mono text-slate-700">
                       {s.actualSheetName || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">
+                      {!s.found
+                        ? '—'
+                        : s.detectedFormat === 'matrix'
+                          ? 'Matrix (Daily Grid)'
+                          : 'Transaction Table'}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       {s.found && s.missingRequiredFields.length === 0 ? (
