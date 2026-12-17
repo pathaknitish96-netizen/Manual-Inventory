@@ -20,6 +20,7 @@ import {
   roundQty,
   todayISO,
 } from '../lib/dateFilter';
+import { formatFirestoreError } from '../lib/firebase';
 import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
 import {
   deleteDieselIssue,
@@ -43,6 +44,8 @@ import { SearchableSelect, type SelectOption } from './SearchableSelect';
 interface DieselManagementViewProps {
   mappings: EquipmentVehicleMapping[];
   ledger: DieselLedger | null;
+  ledgers?: DieselLedger[];
+  isLoadingCloud?: boolean;
   stockEntries: DieselStockEntry[];
   dieselIssues: DieselIssue[];
   creditNotes: DieselCreditNoteRecord[];
@@ -75,6 +78,8 @@ interface DieselManagementViewProps {
 export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   mappings,
   ledger,
+  ledgers = [],
+  isLoadingCloud = false,
   stockEntries,
   dieselIssues,
   creditNotes,
@@ -110,7 +115,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   const equipmentOptions: SelectOption[] = useMemo(
     () =>
       [...mappings]
-        .sort((a, b) => a.equipmentNumber.localeCompare(b.equipmentNumber))
+        .sort((a, b) => (a.equipmentNumber || '').localeCompare(b.equipmentNumber || ''))
         .map((m) => ({
           value: m.id,
           label: m.equipmentNumber,
@@ -123,7 +128,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   const vehicleOptions: SelectOption[] = useMemo(
     () =>
       [...mappings]
-        .sort((a, b) => a.vehicleNumber.localeCompare(b.vehicleNumber))
+        .sort((a, b) => (a.vehicleNumber || '').localeCompare(b.vehicleNumber || ''))
         .map((m) => ({
           value: m.id,
           label: m.vehicleNumber,
@@ -138,20 +143,43 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
     [mappings, selectedMappingId]
   );
 
+  const targetOwnerLedger = useMemo(() => {
+    if (isTemporaryMode) return ledger;
+    const ownerUid = editingIssue?.ownerUid || selectedMapping?.ownerUid;
+    if (!ownerUid) return ledger;
+    return (
+      ledgers.find((l) => l.id === ownerUid || l.ownerUid === ownerUid) ||
+      (ledger && (ledger.id === ownerUid || ledger.ownerUid === ownerUid) ? ledger : null)
+    );
+  }, [isTemporaryMode, ledger, ledgers, editingIssue?.ownerUid, selectedMapping?.ownerUid]);
+
   const formulaStats = useMemo(
     () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes, ledger),
     [stockEntries, dieselIssues, creditNotes, ledger]
   );
 
   const availableBalance = formulaStats.closingBalance;
-  const maxEditableBalance = editingIssue
-    ? roundQty(availableBalance + Number(editingIssue.quantity || 0))
-    : availableBalance;
+  const activeLedgerBalance = useMemo(() => {
+    if (!isTemporaryMode && targetOwnerLedger) {
+      return roundQty(Number(targetOwnerLedger.availableBalance || 0));
+    }
+    return availableBalance;
+  }, [isTemporaryMode, targetOwnerLedger, availableBalance]);
 
+  const maxEditableBalance = editingIssue
+    ? roundQty(activeLedgerBalance + Number(editingIssue.quantity || 0))
+    : activeLedgerBalance;
+
+  const missingOwnerLedger =
+    !isTemporaryMode && !!selectedMapping && !editingIssue && !targetOwnerLedger;
   const parsedIssueQty = Number(issueQty);
   const insufficientDiesel =
-    (!isTemporaryMode && !ledger) ||
+    missingOwnerLedger ||
+    (!isTemporaryMode && !editingIssue && !ledger && ledgers.length === 0) ||
     (Number.isFinite(parsedIssueQty) && parsedIssueQty > maxEditableBalance);
+
+  const showSyncingPlaceholder =
+    isLoadingCloud && !isTemporaryMode && dieselIssues.length === 0 && !ledger;
 
   const filteredIssues = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,14 +188,14 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
       .filter((d) => {
         if (!q) return true;
         return (
-          d.equipmentNumber.toLowerCase().includes(q) ||
+          (d.equipmentNumber || '').toLowerCase().includes(q) ||
           (d.vehicleNumber || '').toLowerCase().includes(q) ||
           (d.meterReading || '').toLowerCase().includes(q) ||
           (d.remarks || '').toLowerCase().includes(q) ||
-          d.transactionDate.includes(q)
+          (d.transactionDate || '').includes(q)
         );
       })
-      .sort((a, b) => b.transactionDate.localeCompare(a.transactionDate));
+      .sort((a, b) => (b.transactionDate || '').localeCompare(a.transactionDate || ''));
   }, [dieselIssues, dateFilter, search]);
 
   const periodIssuedTotal = useMemo(
@@ -273,7 +301,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         });
         cancelEdit();
       } else if (selectedMapping) {
-        if (!isTemporaryMode && !ledger) {
+        if (!isTemporaryMode && !targetOwnerLedger) {
           onNotify({
             type: 'error',
             text: 'Add Opening Stock or a Diesel Receipt first before issuing diesel.',
@@ -315,7 +343,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save diesel issue.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setSubmitting(false);
@@ -331,7 +359,10 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         : (await deleteDieselIssue(confirmDelete, user)).balanceAfter;
       onNotify({
         type: 'success',
-        text: `Deleted diesel issue (${formatQty(confirmDelete.quantity)} L). Available balance restored to ${formatQty(nextBal)} L.`,
+        text:
+          !isTemporaryMode && !confirmDelete.ownerUid
+            ? `Deleted legacy diesel issue (${formatQty(confirmDelete.quantity)} L).`
+            : `Deleted diesel issue (${formatQty(confirmDelete.quantity)} L). Available balance restored to ${formatQty(nextBal)} L.`,
       });
       if (editingIssue?.id === confirmDelete.id) {
         cancelEdit();
@@ -340,7 +371,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to delete diesel issue.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setDeleting(false);
@@ -372,7 +403,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         <div className="bg-blue-700 text-white rounded-xl p-4">
           <p className="text-xs font-medium text-blue-100">Available Diesel</p>
           <p className="text-2xl font-bold tabular-nums mt-1">
-            {formatQty(availableBalance)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `${formatQty(availableBalance)} L`}
           </p>
           <p className="text-[11px] text-blue-100 mt-0.5">
             Current tank balance
@@ -381,7 +412,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs font-medium text-slate-500">Total Issued (All)</p>
           <p className="text-2xl font-bold tabular-nums text-slate-900 mt-1">
-            {formatQty(formulaStats.totalIssued)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `${formatQty(formulaStats.totalIssued)} L`}
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5">
             {dieselIssues.length} issue record(s)
@@ -582,6 +613,23 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
                 <strong className="font-mono">{selectedMapping.vehicleNumber}</strong>
                 {selectedMapping.description ? ` · ${selectedMapping.description}` : ''}
               </span>
+            </div>
+          )}
+
+          {missingOwnerLedger && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                No Diesel Tank Ledger is initialized yet for this Equipment&apos;s owner account. Record an Opening Stock or Diesel Receipt first.
+              </span>
+              {onGoToReceipt && (
+                <button
+                  type="button"
+                  onClick={onGoToReceipt}
+                  className="font-semibold text-blue-800 underline"
+                >
+                  Go to Diesel Receipt
+                </button>
+              )}
             </div>
           )}
 

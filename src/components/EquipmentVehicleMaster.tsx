@@ -19,6 +19,7 @@ import {
   buildThreeSheetTemplateWorkbook,
   parseEquipmentExcelFile,
 } from '../lib/dieselWorkbookProcessor';
+import { formatFirestoreError } from '../lib/firebase';
 import {
   addEquipmentVehicleMapping,
   deleteEquipmentVehicleMapping,
@@ -34,6 +35,7 @@ import {
 
 interface EquipmentVehicleMasterProps {
   mappings: EquipmentVehicleMapping[];
+  isLoadingCloud?: boolean;
   user: User;
   role: UserRole;
   isTemporaryMode: boolean;
@@ -67,6 +69,7 @@ function downloadArrayBuffer(buffer: ArrayBuffer, fileName: string) {
 
 export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   mappings,
+  isLoadingCloud = false,
   user,
   role,
   isTemporaryMode,
@@ -98,14 +101,14 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const sorted = [...mappings].sort((a, b) =>
-      a.equipmentNumber.localeCompare(b.equipmentNumber)
+      (a.equipmentNumber || '').localeCompare(b.equipmentNumber || '')
     );
     if (!q) return sorted;
     return sorted.filter(
       (m) =>
-        m.equipmentNumber.toLowerCase().includes(q) ||
-        m.vehicleNumber.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q)
+        (m.equipmentNumber || '').toLowerCase().includes(q) ||
+        (m.vehicleNumber || '').toLowerCase().includes(q) ||
+        (m.description || '').toLowerCase().includes(q)
     );
   }, [mappings, search]);
 
@@ -163,7 +166,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save mapping.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setSubmitting(false);
@@ -187,7 +190,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to delete mapping.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setDeleting(false);
@@ -209,7 +212,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to read Equipment Excel file.',
+        text: formatFirestoreError(err),
       });
     }
   };
@@ -237,7 +240,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to import equipment Excel.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setUploadingExcel(false);
@@ -499,9 +502,11 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
           <div className="p-10 text-center">
             <Truck className="w-9 h-9 text-slate-300 mx-auto mb-2.5" />
             <p className="text-sm font-medium text-slate-700">
-              {mappings.length === 0
-                ? 'No Equipment–Vehicle pairs registered yet'
-                : 'No matching equipment or vehicles'}
+              {isLoadingCloud && !isTemporaryMode && mappings.length === 0
+                ? 'Loading Equipment–Vehicle pairs from Firestore...'
+                : mappings.length === 0
+                  ? 'No Equipment–Vehicle pairs registered yet'
+                  : 'No matching equipment or vehicles'}
             </p>
             <p className="text-xs text-slate-500 mt-1">
               Add 1-to-1 pairs manually or via Excel upload so Diesel Issue auto-fills matching numbers.

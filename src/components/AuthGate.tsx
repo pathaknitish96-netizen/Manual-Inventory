@@ -1,7 +1,7 @@
 import React from 'react';
 import { signInWithPopup, signOut } from 'firebase/auth';
 import { AlertCircle, Clock, LogIn, LogOut, RefreshCw, ShieldCheck, Wrench } from 'lucide-react';
-import { auth, googleProvider, isFirebaseConfigured } from '../lib/firebase';
+import { auth, formatFirestoreError, googleProvider, isFirebaseConfigured } from '../lib/firebase';
 import type { UserProfile } from '../types/inventory';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -168,7 +168,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Sign-in was cancelled or failed.');
+      setLoginError(formatFirestoreError(err));
     } finally {
       setSigningIn(false);
     }

@@ -16,6 +16,7 @@ import {
   matchesDateFilter,
   todayISO,
 } from '../lib/dateFilter';
+import { formatFirestoreError } from '../lib/firebase';
 import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
 import {
   deleteDieselStockEntry,
@@ -37,6 +38,9 @@ import { DateFilterBar } from './DateFilterBar';
 
 interface ReceiptViewProps {
   ledger: DieselLedger | null;
+  ownLedger?: DieselLedger | null;
+  writeOwnerUid?: string;
+  isLoadingCloud?: boolean;
   stockEntries: DieselStockEntry[];
   dieselIssues: DieselIssue[];
   creditNotes: DieselCreditNoteRecord[];
@@ -67,6 +71,9 @@ interface ReceiptViewProps {
 
 export const ReceiptView: React.FC<ReceiptViewProps> = ({
   ledger,
+  ownLedger,
+  writeOwnerUid,
+  isLoadingCloud = false,
   stockEntries,
   dieselIssues,
   creditNotes,
@@ -79,6 +86,8 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
   onNotify,
 }) => {
   const canWrite = isOperatorOrAboveRole(role);
+  const effectiveWriteOwnerUid = writeOwnerUid || user.uid;
+  const targetLedger = ownLedger !== undefined ? ownLedger : ledger;
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<DieselStockEntry | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DieselStockEntry | null>(null);
@@ -98,17 +107,29 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
     createDefaultDateFilter()
   );
 
-  const hasOpening = useMemo(
-    () =>
-      stockEntries.some((e) => e.entryType === 'opening') ||
-      Number(ledger?.openingStock || 0) > 0,
-    [stockEntries, ledger?.openingStock]
-  );
+  const hasOpening = useMemo(() => {
+    if (isTemporaryMode) {
+      return (
+        stockEntries.some((e) => e.entryType === 'opening') ||
+        Number(ledger?.openingStock || 0) > 0
+      );
+    }
+    return (
+      stockEntries.some(
+        (e) =>
+          e.entryType === 'opening' &&
+          (!e.ownerUid || e.ownerUid === effectiveWriteOwnerUid)
+      ) || Number(targetLedger?.openingStock || 0) > 0
+    );
+  }, [isTemporaryMode, stockEntries, ledger?.openingStock, targetLedger?.openingStock, effectiveWriteOwnerUid]);
 
   const formulaStats = useMemo(
     () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes, ledger),
     [stockEntries, dieselIssues, creditNotes, ledger]
   );
+
+  const showSyncingPlaceholder =
+    isLoadingCloud && !isTemporaryMode && stockEntries.length === 0 && !ledger;
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -121,10 +142,10 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
           (e.supplier || '').toLowerCase().includes(q) ||
           (e.supplierOrRef || '').toLowerCase().includes(q) ||
           (e.remarks || '').toLowerCase().includes(q) ||
-          e.transactionDate.includes(q)
+          (e.transactionDate || '').includes(q)
         );
       })
-      .sort((a, b) => b.transactionDate.localeCompare(a.transactionDate));
+      .sort((a, b) => (b.transactionDate || '').localeCompare(a.transactionDate || ''));
   }, [stockEntries, dateFilter, search]);
 
   const filteredTotalQty = useMemo(
@@ -220,7 +241,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
               remarks,
             },
             user,
-            ledger?.ownerUid || user.uid
+            effectiveWriteOwnerUid
           );
           nextBal = res.availableBalance;
         }
@@ -235,7 +256,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save diesel receipt.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setSubmitting(false);
@@ -251,13 +272,20 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         : (await deleteDieselStockEntry(confirmDelete, user)).availableBalance;
       onNotify({
         type: 'success',
-        text: `Deleted receipt (${formatQty(confirmDelete.quantity)} L). Available balance: ${formatQty(nextBal)} L.`,
+        text:
+          !isTemporaryMode && !confirmDelete.ownerUid
+            ? `Deleted legacy receipt (${formatQty(confirmDelete.quantity)} L).`
+            : `Deleted receipt (${formatQty(confirmDelete.quantity)} L). Available balance: ${formatQty(nextBal)} L.`,
       });
+      if (editing?.id === confirmDelete.id) {
+        setShowForm(false);
+        setEditing(null);
+      }
       setConfirmDelete(null);
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to delete receipt.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setDeleting(false);
@@ -291,19 +319,19 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs font-medium text-slate-500">Opening Balance</p>
           <p className="text-2xl font-bold tabular-nums text-slate-900 mt-1">
-            {formatQty(formulaStats.openingStock)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `${formatQty(formulaStats.openingStock)} L`}
           </p>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs font-medium text-slate-500">Total Receipts</p>
           <p className="text-2xl font-bold tabular-nums text-emerald-700 mt-1">
-            +{formatQty(formulaStats.totalReceipts)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `+${formatQty(formulaStats.totalReceipts)} L`}
           </p>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs font-medium text-slate-500">Filtered Total</p>
           <p className="text-2xl font-bold tabular-nums text-slate-900 mt-1">
-            {formatQty(filteredTotalQty)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `${formatQty(filteredTotalQty)} L`}
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5">
             {filteredEntries.length} receipt(s)
@@ -312,7 +340,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         <div className="bg-blue-700 text-white rounded-xl p-4">
           <p className="text-xs font-medium text-blue-100">Available Diesel</p>
           <p className="text-2xl font-bold tabular-nums mt-1">
-            {formatQty(formulaStats.closingBalance)} L
+            {showSyncingPlaceholder ? 'Syncing...' : `${formatQty(formulaStats.closingBalance)} L`}
           </p>
           <p className="text-[11px] text-blue-100 mt-0.5">
             After issues &amp; credit notes

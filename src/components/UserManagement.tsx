@@ -10,7 +10,7 @@ import {
   UserCheck,
   UserX,
 } from 'lucide-react';
-import { BOOTSTRAPPED_ADMIN_EMAIL } from '../lib/firebase';
+import { BOOTSTRAPPED_ADMIN_EMAIL, formatFirestoreError } from '../lib/firebase';
 import { updateUserRoleAndStatus } from '../services/inventoryService';
 import {
   formatRoleLabel,
@@ -200,7 +200,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update user account.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setUpdatingUid(null);
@@ -253,7 +253,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     } catch (err) {
       onNotify({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update data scope.',
+        text: formatFirestoreError(err),
       });
     } finally {
       setUpdatingUid(null);

@@ -17,6 +17,7 @@ import {
   reInspectWithManualMapping,
 } from './dieselWorkbookProcessor';
 import {
+  aggregateDieselLedgers,
   calculateDieselBalanceFormula,
   deleteCreditNoteInMemory,
   deleteDieselIssueInMemory,
@@ -29,7 +30,8 @@ import {
   updateDieselStockInMemory,
   upsertMappingsInMemory,
 } from './temporaryInventory';
-import type { EquipmentVehicleMapping } from '../types/inventory';
+import { formatFirestoreError } from './firebase';
+import type { DieselLedger, DieselStockEntry, EquipmentVehicleMapping } from '../types/inventory';
 
 const ACTOR = { uid: 'uid_op_test', email: 'operator@site.example' };
 
@@ -945,5 +947,128 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(applied.issues[1].transactionDate, '2026-12-03');
     assert.equal(applied.issues[1].quantity, 55);
   });
+
+  it('recalculates dashboard totals from saved records even when a stale or zeroed ledger document is passed, and aggregates multi-owner ledgers', () => {
+    const entries: DieselStockEntry[] = [
+      {
+        id: 'dse_open',
+        transactionDate: '2026-12-01',
+        entryType: 'opening',
+        quantity: 1200,
+        balanceAfter: 1200,
+        supplierOrRef: 'Opening Tank',
+        remarks: 'Initial dip',
+        ownerUid: 'op_1',
+        performedByUid: 'op_1',
+        performedByEmail: 'op1@site.example',
+      },
+      {
+        id: 'dse_add',
+        transactionDate: '2026-12-02',
+        entryType: 'addition',
+        quantity: 3000,
+        balanceAfter: 4200,
+        supplierOrRef: 'IOCL',
+        supplier: 'IndianOil',
+        invoiceNumber: 'INV-881',
+        remarks: 'Tanker',
+        ownerUid: 'op_1',
+        performedByUid: 'op_1',
+        performedByEmail: 'op1@site.example',
+      },
+    ];
+
+    const zeroedMasterLedger: DieselLedger = {
+      id: 'master_uid',
+      openingStock: 0,
+      totalAdded: 0,
+      totalIssued: 0,
+      availableBalance: 0,
+      ownerUid: 'master_uid',
+      updatedBy: 'master_uid',
+    };
+
+    // Previously a 0 L fallbackLedger overwrote closingBalance with 0 L!
+    const stats = calculateDieselBalanceFormula(entries, [], [], zeroedMasterLedger);
+    assert.equal(stats.openingStock, 1200);
+    assert.equal(stats.totalReceipts, 3000);
+    assert.equal(stats.totalIssued, 0);
+    assert.equal(stats.closingBalance, 4200);
+
+    // When all arrays are empty, fallbackLedger values are preserved
+    const fallbackOnly = calculateDieselBalanceFormula([], [], [], {
+      id: 'op_1',
+      openingStock: 500,
+      totalAdded: 1000,
+      totalIssued: 250,
+      availableBalance: 1250,
+      ownerUid: 'op_1',
+      updatedBy: 'op_1',
+    });
+    assert.equal(fallbackOnly.closingBalance, 1250);
+
+    // Multi-owner ledger aggregation preserves sums and prefers caller ownerUid
+    const combined = aggregateDieselLedgers(
+      [
+        zeroedMasterLedger,
+        {
+          id: 'op_1',
+          openingStock: 1200,
+          totalAdded: 3000,
+          totalIssued: 400,
+          availableBalance: 3800,
+          ownerUid: 'op_1',
+          updatedBy: 'op_1',
+        },
+      ],
+      'master_uid'
+    );
+    assert.ok(combined);
+    assert.equal(combined.id, 'master_uid');
+    assert.equal(combined.ownerUid, 'master_uid');
+    assert.equal(combined.openingStock, 1200);
+    assert.equal(combined.totalAdded, 3000);
+    assert.equal(combined.totalIssued, 400);
+    assert.equal(combined.availableBalance, 3800);
+  });
+
+  it('formats JSON-serialized Firestore permission and offline errors cleanly and keeps receipt + equipment creation idempotent without duplicates', () => {
+    const permJson = JSON.stringify({
+      error: 'Missing or insufficient permissions.',
+      code: 'permission-denied',
+      operationType: 'list',
+      path: 'dieselStockEntries',
+      authInfo: { userId: 'u1' },
+    });
+    const permMsg = formatFirestoreError(new Error(permJson));
+    assert.match(permMsg, /Permission denied on dieselStockEntries/i);
+
+    const offlineJson = JSON.stringify({
+      error: 'Failed to get document because the client is offline.',
+      code: 'unavailable',
+      operationType: 'get',
+      path: 'dieselLedger/u1',
+      authInfo: { userId: 'u1' },
+    });
+    const offlineMsg = formatFirestoreError(new Error(offlineJson));
+    assert.match(offlineMsg, /temporarily unreachable/i);
+
+    // Re-upserting the exact same Equipment-Vehicle pair updates cleanly with 0 duplicates
+    const firstMap = upsertMappingsInMemory(
+      [],
+      [{ equipmentNumber: 'EX-55', vehicleNumber: 'PB-10-EX-55', description: 'Crawler' }],
+      ACTOR.uid
+    );
+    assert.equal(firstMap.mappings.length, 1);
+    const repeatMap = upsertMappingsInMemory(
+      firstMap.mappings,
+      [{ equipmentNumber: 'EX-55', vehicleNumber: 'PB-10-EX-55', description: 'Crawler Updated' }],
+      ACTOR.uid
+    );
+    assert.equal(repeatMap.mappings.length, 1);
+    assert.equal(repeatMap.updated, 1);
+    assert.equal(repeatMap.created, 0);
+  });
 });
+
 

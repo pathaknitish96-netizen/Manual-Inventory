@@ -4,6 +4,7 @@ import {
   doc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -19,6 +20,7 @@ export enum OperationType {
 
 export interface FirestoreErrorInfo {
   error: string;
+  code?: string;
   operationType: OperationType;
   path: string | null;
   authInfo: {
@@ -48,7 +50,15 @@ let authInstance: Auth;
 
 if (isFirebaseConfigured) {
   app = initializeApp(firebaseConfig);
-  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  try {
+    dbInstance = initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
   authInstance = getAuth(app);
 } else {
   app = initializeApp({ apiKey: 'unconfigured', projectId: 'unconfigured', appId: 'unconfigured' });
@@ -61,13 +71,27 @@ export const auth = authInstance;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export function handleFirestoreError(
+function extractFirebaseErrorCode(error: unknown): string {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+  ) {
+    return (error as { code: string }).code;
+  }
+  return '';
+}
+
+export function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
+): FirestoreErrorInfo {
+  const code = extractFirebaseErrorCode(error);
+  return {
     error: error instanceof Error ? error.message : String(error),
+    ...(code ? { code } : {}),
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -83,6 +107,51 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+}
+
+export function formatFirestoreError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error || 'Unknown database error');
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (parsed && typeof parsed.error === 'string') {
+      const code = parsed.code || '';
+      if (
+        code === 'permission-denied' ||
+        parsed.error.toLowerCase().includes('missing or insufficient permissions')
+      ) {
+        return `Permission denied on ${parsed.path || 'Firestore'}: verify user role approval and deployed Firestore security rules.`;
+      }
+      if (code === 'unavailable' || parsed.error.toLowerCase().includes('offline')) {
+        return `Firestore is temporarily unreachable (${parsed.path || 'network'}). Check internet connection and retry.`;
+      }
+      return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+    }
+  } catch {
+    // Raw message is already plain text
+  }
+  return raw;
+}
+
+export function recordFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): { info: FirestoreErrorInfo; message: string; code: string } {
+  const info = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Error: ', JSON.stringify(info));
+  return {
+    info,
+    message: formatFirestoreError(JSON.stringify(info)),
+    code: info.code || '',
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
@@ -95,8 +164,15 @@ export async function testConnection(): Promise<{ ok: boolean; offline: boolean 
     await getDocFromServer(doc(db, 'test', 'connection'));
     return { ok: true, offline: false };
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    const code = extractFirebaseErrorCode(error);
+    if (
+      code === 'unavailable' ||
+      msg.includes('the client is offline') ||
+      msg.includes('client is offline') ||
+      msg.includes('network error')
+    ) {
+      console.error('Firestore connection check reported offline state:', msg || code);
       return { ok: false, offline: true };
     }
     return { ok: true, offline: false };

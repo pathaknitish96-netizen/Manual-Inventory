@@ -18,6 +18,7 @@ import {
   Fuel,
   LogOut,
   Menu,
+  RefreshCw,
   RotateCcw,
   Shield,
   Truck,
@@ -45,12 +46,14 @@ import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
-  handleFirestoreError,
+  formatFirestoreError,
   isFirebaseConfigured,
   OperationType,
+  recordFirestoreError,
   testConnection,
 } from './lib/firebase';
 import {
+  aggregateDieselLedgers,
   createEmptyTemporaryState,
   deleteCreditNoteInMemory,
   deleteDieselIssueInMemory,
@@ -118,6 +121,13 @@ function AppShell() {
   const [dieselStockEntries, setDieselStockEntries] = useState<DieselStockEntry[]>([]);
   const [dieselIssues, setDieselIssues] = useState<DieselIssue[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [firestoreLoading, setFirestoreLoading] = useState(false);
+  const [firestoreError, setFirestoreError] = useState<{
+    path: string;
+    message: string;
+    code: string;
+  } | null>(null);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
 
   // Strict Temporary In-Memory Session State (never persisted to localStorage — resets on refresh)
   const [tempState, setTempState] = useState<TemporaryDieselState>(() =>
@@ -134,6 +144,8 @@ function AppShell() {
     setDieselStockEntries([]);
     setDieselIssues([]);
     setUsersList([]);
+    setFirestoreError(null);
+    setFirestoreLoading(false);
   }, []);
 
   const clearTemporaryState = useCallback(() => {
@@ -160,21 +172,44 @@ function AppShell() {
     } catch (err) {
       if (lastUidRef.current === currentUser.uid) {
         setProfile(null);
-        setAuthError(
-          err instanceof Error ? err.message : 'Unable to load user profile.'
-        );
+        setAuthError(formatFirestoreError(err));
       }
     }
   }, []);
 
+  const handleRetrySync = useCallback(async () => {
+    setFirestoreError(null);
+    const res = await testConnection();
+    setFirebaseOffline(res.offline);
+    setSyncRetryNonce((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     testConnection().then((res) => {
-      if (res.offline) setFirebaseOffline(true);
+      setFirebaseOffline(res.offline);
     });
+
+    const handleOnline = () => {
+      testConnection().then((res) => {
+        setFirebaseOffline(res.offline);
+        if (!res.offline) {
+          setSyncRetryNonce((n) => n + 1);
+        }
+      });
+    };
+    const handleOffline = () => {
+      setFirebaseOffline(true);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     if (!isFirebaseConfigured) {
       setAuthReady(true);
-      return;
+      return () => {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+      };
     }
 
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
@@ -201,7 +236,11 @@ function AppShell() {
       }
       setAuthReady(true);
     });
-    return unsub;
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      unsub();
+    };
   }, [loadProfile, clearStoreState, clearTemporaryState]);
 
   const isVerifiedUser = !!user?.emailVerified;
@@ -237,15 +276,17 @@ function AppShell() {
     return [user.uid];
   }, [user?.uid, isMasterAdmin, effectiveRole, allowedOwnersKey, profile?.allowedOwnerUids]);
 
-  const firestoreDieselLedger = useMemo(() => {
+  const ownDieselLedger = useMemo(() => {
     if (!user?.uid || dieselLedgers.length === 0) return null;
     return (
-      dieselLedgers.find((l) => l.id === user.uid || l.ownerUid === user.uid) ||
-      (isMasterAdmin ? dieselLedgers.find((l) => l.id === 'main') : null) ||
-      dieselLedgers[0] ||
-      null
+      dieselLedgers.find((l) => l.id === user.uid || l.ownerUid === user.uid) || null
     );
-  }, [dieselLedgers, user?.uid, isMasterAdmin]);
+  }, [dieselLedgers, user?.uid]);
+
+  const firestoreDieselLedger = useMemo(
+    () => aggregateDieselLedgers(dieselLedgers, user?.uid),
+    [dieselLedgers, user?.uid]
+  );
 
   // Live Firestore subscriptions
   useEffect(() => {
@@ -253,6 +294,49 @@ function AppShell() {
       clearStoreState();
       return;
     }
+
+    let active = true;
+    const settled = { mappings: false, ledgers: false, entries: false, issues: false };
+    setFirestoreLoading(true);
+    setFirestoreError(null);
+
+    const markSettled = (key: keyof typeof settled) => {
+      if (!active) return;
+      settled[key] = true;
+      if (settled.mappings && settled.ledgers && settled.entries && settled.issues) {
+        setFirestoreLoading(false);
+      }
+    };
+
+    const handleListenerSuccess = (pathPrefix: string) => {
+      if (!active) return;
+      setFirebaseOffline(false);
+      setFirestoreError((prev) =>
+        prev && prev.path.startsWith(pathPrefix) ? null : prev
+      );
+    };
+
+    const handleListenerError = (
+      err: unknown,
+      op: OperationType,
+      path: string,
+      key: keyof typeof settled
+    ) => {
+      if (!active) return;
+      const recorded = recordFirestoreError(err, op, path);
+      setFirestoreError({
+        path,
+        message: recorded.message,
+        code: recorded.code,
+      });
+      if (
+        recorded.code === 'unavailable' ||
+        recorded.message.toLowerCase().includes('unreachable')
+      ) {
+        setFirebaseOffline(true);
+      }
+      markSettled(key);
+    };
 
     const buildScopedQuery = (colName: string, maxLimit: number) => {
       const colRef = collection(db, colName);
@@ -276,14 +360,17 @@ function AppShell() {
     const unsubMappings = onSnapshot(
       buildScopedQuery('equipmentVehicles', 1000),
       (snap) => {
+        if (!active) return;
         setMappings(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<EquipmentVehicleMapping, 'id'>),
           }))
         );
+        handleListenerSuccess('equipmentVehicles');
+        markSettled('mappings');
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'equipmentVehicles')
+      (err) => handleListenerError(err, OperationType.LIST, 'equipmentVehicles', 'mappings')
     );
 
     let unsubLedger: () => void;
@@ -291,28 +378,34 @@ function AppShell() {
       unsubLedger = onSnapshot(
         query(collection(db, 'dieselLedger'), limit(50)),
         (snap) => {
+          if (!active) return;
           setDieselLedgers(
             snap.docs.map((d) => ({
               id: d.id,
               ...(d.data() as Omit<DieselLedger, 'id'>),
             }))
           );
+          handleListenerSuccess('dieselLedger');
+          markSettled('ledgers');
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'dieselLedger')
+        (err) => handleListenerError(err, OperationType.LIST, 'dieselLedger', 'ledgers')
       );
     } else if (authorizedOwnerUids.length === 1) {
       const targetUid = authorizedOwnerUids[0];
       unsubLedger = onSnapshot(
         doc(db, 'dieselLedger', targetUid),
         (snap) => {
+          if (!active) return;
           setDieselLedgers(
             snap.exists()
               ? [{ id: snap.id, ...(snap.data() as Omit<DieselLedger, 'id'>) }]
               : []
           );
+          handleListenerSuccess('dieselLedger');
+          markSettled('ledgers');
         },
         (err) =>
-          handleFirestoreError(err, OperationType.GET, `dieselLedger/${targetUid}`)
+          handleListenerError(err, OperationType.GET, `dieselLedger/${targetUid}`, 'ledgers')
       );
     } else {
       unsubLedger = onSnapshot(
@@ -322,47 +415,57 @@ function AppShell() {
           limit(15)
         ),
         (snap) => {
+          if (!active) return;
           setDieselLedgers(
             snap.docs.map((d) => ({
               id: d.id,
               ...(d.data() as Omit<DieselLedger, 'id'>),
             }))
           );
+          handleListenerSuccess('dieselLedger');
+          markSettled('ledgers');
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'dieselLedger')
+        (err) => handleListenerError(err, OperationType.LIST, 'dieselLedger', 'ledgers')
       );
     }
 
     const unsubDieselEntries = onSnapshot(
       buildScopedQuery('dieselStockEntries', 1000),
       (snap) => {
+        if (!active) return;
         setDieselStockEntries(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<DieselStockEntry, 'id'>),
           }))
         );
+        handleListenerSuccess('dieselStockEntries');
+        markSettled('entries');
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'dieselStockEntries')
+      (err) => handleListenerError(err, OperationType.LIST, 'dieselStockEntries', 'entries')
     );
 
     const unsubDieselIssues = onSnapshot(
       buildScopedQuery('dieselIssues', 2000),
       (snap) => {
+        if (!active) return;
         setDieselIssues(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DieselIssue, 'id'>) }))
         );
+        handleListenerSuccess('dieselIssues');
+        markSettled('issues');
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'dieselIssues')
+      (err) => handleListenerError(err, OperationType.LIST, 'dieselIssues', 'issues')
     );
 
     return () => {
+      active = false;
       unsubMappings();
       unsubLedger();
       unsubDieselEntries();
       unsubDieselIssues();
     };
-  }, [canReadStore, user, isMasterAdmin, authorizedOwnerUids, clearStoreState]);
+  }, [canReadStore, user, isMasterAdmin, authorizedOwnerUids, clearStoreState, syncRetryNonce]);
 
   useEffect(() => {
     if (!canReadStore || !isMasterAdmin) {
@@ -374,10 +477,13 @@ function AppShell() {
       (snap) => {
         setUsersList(snap.docs.map((d) => d.data() as UserProfile));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+      (err) => {
+        const recorded = recordFirestoreError(err, OperationType.LIST, 'users');
+        setFirestoreError({ path: 'users', message: recorded.message, code: recorded.code });
+      }
     );
     return unsubUsers;
-  }, [canReadStore, isMasterAdmin]);
+  }, [canReadStore, isMasterAdmin, syncRetryNonce]);
 
   const isTemporaryMode = tempState.sessionMode === 'temporary';
   const hasTemporaryData = hasAnyTemporaryData(tempState);
@@ -394,6 +500,24 @@ function AppShell() {
         ? tempState.dieselLedger
         : firestoreDieselLedger,
     [isTemporaryMode, tempState.dieselActive, tempState.dieselLedger, firestoreDieselLedger]
+  );
+
+  const effectiveOwnDieselLedger = useMemo(
+    () =>
+      isTemporaryMode && tempState.dieselActive
+        ? tempState.dieselLedger
+        : ownDieselLedger,
+    [isTemporaryMode, tempState.dieselActive, tempState.dieselLedger, ownDieselLedger]
+  );
+
+  const effectiveDieselLedgers = useMemo(
+    () =>
+      isTemporaryMode && tempState.dieselActive
+        ? tempState.dieselLedger
+          ? [tempState.dieselLedger]
+          : []
+        : dieselLedgers,
+    [isTemporaryMode, tempState.dieselActive, tempState.dieselLedger, dieselLedgers]
   );
 
   const effectiveDieselEntries = useMemo(
@@ -1115,6 +1239,58 @@ function AppShell() {
             </div>
           </div>
 
+          {!isTemporaryMode && firestoreError && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-red-300 bg-red-50 p-3.5 text-sm text-red-900 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+                <div className="min-w-0">
+                  <p className="font-semibold">Cloud Data Sync Issue ({firestoreError.path})</p>
+                  <p className="text-xs text-red-800 mt-0.5 break-words">{firestoreError.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetrySync}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white hover:bg-red-100 px-3 py-1.5 text-xs font-semibold text-red-800 shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Sync</span>
+              </button>
+            </div>
+          )}
+
+          {!isTemporaryMode && !firestoreError && firebaseOffline && (
+            <div
+              role="status"
+              className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-900 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                <span>
+                  Firestore connection appears offline. Displayed records may be cached locally until connection recovers.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetrySync}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900 shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Connection</span>
+              </button>
+            </div>
+          )}
+
+          {!isTemporaryMode && !firestoreError && !firebaseOffline && firestoreLoading && (
+            <div className="mb-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-medium text-blue-900 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-700 shrink-0" />
+              <span>Syncing live records from Cloud Firestore...</span>
+            </div>
+          )}
+
           {toast && (
             <div
               role="status"
@@ -1146,6 +1322,9 @@ function AppShell() {
           {activeTab === 'receipt' && (
             <ReceiptView
               ledger={effectiveDieselLedger}
+              ownLedger={effectiveOwnDieselLedger}
+              writeOwnerUid={user.uid}
+              isLoadingCloud={firestoreLoading}
               stockEntries={effectiveDieselEntries}
               dieselIssues={effectiveDieselIssues}
               creditNotes={effectiveCreditNotes}
@@ -1163,6 +1342,8 @@ function AppShell() {
             <DieselManagementView
               mappings={effectiveMappings}
               ledger={effectiveDieselLedger}
+              ledgers={effectiveDieselLedgers}
+              isLoadingCloud={firestoreLoading}
               stockEntries={effectiveDieselEntries}
               dieselIssues={effectiveDieselIssues}
               creditNotes={effectiveCreditNotes}
@@ -1181,6 +1362,7 @@ function AppShell() {
           {activeTab === 'equipment' && (
             <EquipmentVehicleMaster
               mappings={effectiveMappings}
+              isLoadingCloud={firestoreLoading}
               user={user}
               role={effectiveRole}
               isTemporaryMode={isTemporaryMode}

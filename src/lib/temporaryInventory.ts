@@ -62,6 +62,40 @@ export function recomputeDieselLedgerFromRecords(
   };
 }
 
+export function aggregateDieselLedgers(
+  ledgers: DieselLedger[],
+  preferredOwnerUid?: string
+): DieselLedger | null {
+  if (ledgers.length === 0) return null;
+  if (ledgers.length === 1) return ledgers[0];
+
+  let openingStock = 0;
+  let totalAdded = 0;
+  let totalIssued = 0;
+  let availableBalance = 0;
+  for (const l of ledgers) {
+    openingStock = roundQty(openingStock + Number(l.openingStock || 0));
+    totalAdded = roundQty(totalAdded + Number(l.totalAdded || 0));
+    totalIssued = roundQty(totalIssued + Number(l.totalIssued || 0));
+    availableBalance = roundQty(availableBalance + Number(l.availableBalance || 0));
+  }
+
+  const preferred = preferredOwnerUid
+    ? ledgers.find((l) => l.id === preferredOwnerUid || l.ownerUid === preferredOwnerUid)
+    : undefined;
+
+  return {
+    id: preferred?.id || ledgers[0].id,
+    openingStock,
+    totalAdded,
+    totalIssued,
+    availableBalance,
+    ownerUid: preferredOwnerUid || preferred?.ownerUid || ledgers[0].ownerUid,
+    updatedBy: preferred?.updatedBy || ledgers[0].updatedBy,
+    updatedAt: preferred?.updatedAt || ledgers[0].updatedAt,
+  };
+}
+
 export function calculateDieselBalanceFormula(
   entries: DieselStockEntry[],
   issues: DieselIssue[],
@@ -110,13 +144,9 @@ export function calculateDieselBalanceFormula(
   const totalIssued = roundQty(
     issues.reduce((sum, i) => sum + Number(i.quantity || 0), 0)
   );
-  const rawClosing = roundQty(
+  const closingBalance = roundQty(
     openingStock + totalReceipts + creditNoteAdjustment - totalIssued
   );
-  const closingBalance =
-    fallbackLedger && creditNotes.length === 0
-      ? roundQty(Number(fallbackLedger.availableBalance ?? rawClosing))
-      : rawClosing;
 
   return {
     openingStock,

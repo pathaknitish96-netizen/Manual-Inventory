@@ -1,5 +1,6 @@
 import type { User } from 'firebase/auth';
 import {
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -198,7 +199,9 @@ export async function updateEquipmentVehicleMapping(
     throw new Error('Both Equipment Number and Vehicle Number are required.');
   }
   if (!existing.ownerUid) {
-    throw new Error('Equipment mapping ownerUid is required.');
+    throw new Error(
+      'This legacy equipment mapping is missing an owner ID (ownerUid). Delete and re-add the pair to update it.'
+    );
   }
 
   const ownerUid = existing.ownerUid;
@@ -542,7 +545,9 @@ export async function updateDieselStockEntry(
     throw new Error('Invalid transaction date.');
   }
   if (!existing.ownerUid) {
-    throw new Error('Receipt record is missing ownerUid.');
+    throw new Error(
+      'This legacy receipt record is missing an owner ID (ownerUid) and cannot update a ledger.'
+    );
   }
 
   const ownerUid = existing.ownerUid;
@@ -635,7 +640,12 @@ export async function deleteDieselStockEntry(
   user: User
 ): Promise<{ availableBalance: number }> {
   if (!existing.ownerUid) {
-    throw new Error('Receipt record is missing ownerUid.');
+    try {
+      await deleteDoc(doc(db, 'dieselStockEntries', existing.id));
+      return { availableBalance: 0 };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `dieselStockEntries/${existing.id}`);
+    }
   }
 
   const ownerUid = existing.ownerUid;
@@ -825,7 +835,9 @@ export async function updateDieselIssue(
     throw new Error('Invalid transaction date.');
   }
   if (!existing.ownerUid) {
-    throw new Error('Diesel issue record is missing ownerUid.');
+    throw new Error(
+      'This legacy diesel issue record is missing an owner ID (ownerUid) and cannot update a ledger.'
+    );
   }
 
   const ownerUid = existing.ownerUid;
@@ -921,7 +933,12 @@ export async function deleteDieselIssue(
   user: User
 ): Promise<{ balanceAfter: number }> {
   if (!existing.ownerUid) {
-    throw new Error('Diesel issue record is missing ownerUid.');
+    try {
+      await deleteDoc(doc(db, 'dieselIssues', existing.id));
+      return { balanceAfter: 0 };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `dieselIssues/${existing.id}`);
+    }
   }
 
   const ownerUid = existing.ownerUid;
