@@ -66,14 +66,15 @@ export function aggregateDieselLedgers(
   ledgers: DieselLedger[],
   preferredOwnerUid?: string
 ): DieselLedger | null {
-  if (ledgers.length === 0) return null;
-  if (ledgers.length === 1) return ledgers[0];
+  const operational = ledgers.filter((l) => l.id !== 'main');
+  if (operational.length === 0) return null;
+  if (operational.length === 1) return operational[0];
 
   let openingStock = 0;
   let totalAdded = 0;
   let totalIssued = 0;
   let availableBalance = 0;
-  for (const l of ledgers) {
+  for (const l of operational) {
     openingStock = roundQty(openingStock + Number(l.openingStock || 0));
     totalAdded = roundQty(totalAdded + Number(l.totalAdded || 0));
     totalIssued = roundQty(totalIssued + Number(l.totalIssued || 0));
@@ -81,18 +82,18 @@ export function aggregateDieselLedgers(
   }
 
   const preferred = preferredOwnerUid
-    ? ledgers.find((l) => l.id === preferredOwnerUid || l.ownerUid === preferredOwnerUid)
+    ? operational.find((l) => l.id === preferredOwnerUid || l.ownerUid === preferredOwnerUid)
     : undefined;
 
   return {
-    id: preferred?.id || ledgers[0].id,
+    id: preferred?.id || operational[0].id,
     openingStock,
     totalAdded,
     totalIssued,
     availableBalance,
-    ownerUid: preferredOwnerUid || preferred?.ownerUid || ledgers[0].ownerUid,
-    updatedBy: preferred?.updatedBy || ledgers[0].updatedBy,
-    updatedAt: preferred?.updatedAt || ledgers[0].updatedAt,
+    ownerUid: preferredOwnerUid || preferred?.ownerUid || operational[0].ownerUid,
+    updatedBy: preferred?.updatedBy || operational[0].updatedBy,
+    updatedAt: preferred?.updatedAt || operational[0].updatedAt,
   };
 }
 
@@ -100,7 +101,7 @@ export function calculateDieselBalanceFormula(
   entries: DieselStockEntry[],
   issues: DieselIssue[],
   creditNotes: DieselCreditNoteRecord[],
-  fallbackLedger: DieselLedger | null
+  _fallbackLedger?: DieselLedger | null
 ): {
   openingStock: number;
   totalReceipts: number;
@@ -108,34 +109,21 @@ export function calculateDieselBalanceFormula(
   totalIssued: number;
   closingBalance: number;
 } {
-  if (
-    entries.length === 0 &&
-    issues.length === 0 &&
-    creditNotes.length === 0 &&
-    fallbackLedger
-  ) {
-    const opening = roundQty(Number(fallbackLedger.openingStock || 0));
-    const added = roundQty(Number(fallbackLedger.totalAdded || 0));
-    const issued = roundQty(Number(fallbackLedger.totalIssued || 0));
-    const closing = roundQty(Number(fallbackLedger.availableBalance || 0));
-    const adj = roundQty(closing - (opening + added - issued));
-    return {
-      openingStock: opening,
-      totalReceipts: added,
-      creditNoteAdjustment: adj,
-      totalIssued: issued,
-      closingBalance: closing,
-    };
-  }
+  void _fallbackLedger;
 
   let openingStock = 0;
   let totalReceipts = 0;
   let totalStockAdj = 0;
   for (const e of entries) {
     const q = Number(e.quantity || 0);
-    if (e.entryType === 'opening') openingStock = roundQty(openingStock + q);
-    else if (e.entryType === 'addition') totalReceipts = roundQty(totalReceipts + q);
-    else totalStockAdj = roundQty(totalStockAdj + q);
+    if (!Number.isFinite(q)) continue;
+    if (e.entryType === 'opening') {
+      if (q > 0) openingStock = roundQty(openingStock + q);
+    } else if (e.entryType === 'addition') {
+      totalReceipts = roundQty(totalReceipts + q);
+    } else {
+      totalStockAdj = roundQty(totalStockAdj + q);
+    }
   }
   const creditNet = roundQty(
     creditNotes.reduce((sum, cn) => sum + Number(cn.signedQuantity || 0), 0)
@@ -155,6 +143,46 @@ export function calculateDieselBalanceFormula(
     totalIssued,
     closingBalance,
   };
+}
+
+export interface OpeningBalanceAuditSummary {
+  openingEntries: DieselStockEntry[];
+  totalAuthorizedOpening: number;
+  unbackedLedgers: DieselLedger[];
+}
+
+export function auditOpeningBalanceSources(
+  entries: DieselStockEntry[],
+  ledgers: DieselLedger[],
+  isTemporaryMode: boolean
+): OpeningBalanceAuditSummary {
+  const openingEntries = entries.filter(
+    (e) =>
+      e.entryType === 'opening' &&
+      Number.isFinite(Number(e.quantity)) &&
+      Number(e.quantity) > 0 &&
+      (isTemporaryMode || !!e.performedByUid)
+  );
+
+  const totalAuthorizedOpening = roundQty(
+    openingEntries.reduce((sum, e) => sum + Number(e.quantity || 0), 0)
+  );
+
+  if (isTemporaryMode) {
+    return { openingEntries, totalAuthorizedOpening, unbackedLedgers: [] };
+  }
+
+  const unbackedLedgers = ledgers.filter((l) => {
+    const ledgerOpening = Number(l.openingStock || 0);
+    if (ledgerOpening <= 0) return false;
+    if (l.id === 'main') return true;
+    const ownerId = l.ownerUid || l.id;
+    return !openingEntries.some(
+      (e) => !e.ownerUid || !ownerId || e.ownerUid === ownerId
+    );
+  });
+
+  return { openingEntries, totalAuthorizedOpening, unbackedLedgers };
 }
 
 export function resyncCreditNotesWithReceipts(

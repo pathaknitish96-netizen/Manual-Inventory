@@ -160,11 +160,33 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
 
   const availableBalance = formulaStats.closingBalance;
   const activeLedgerBalance = useMemo(() => {
-    if (!isTemporaryMode && targetOwnerLedger) {
-      return roundQty(Number(targetOwnerLedger.availableBalance || 0));
+    if (isTemporaryMode) return availableBalance;
+    const ownerUid = editingIssue?.ownerUid || selectedMapping?.ownerUid;
+    if (!ownerUid) return availableBalance;
+    const ownerEntries = stockEntries.filter((e) => !e.ownerUid || e.ownerUid === ownerUid);
+    const ownerIssues = dieselIssues.filter((i) => !i.ownerUid || i.ownerUid === ownerUid);
+    const ownerComputedBalance = calculateDieselBalanceFormula(
+      ownerEntries,
+      ownerIssues,
+      creditNotes
+    ).closingBalance;
+    if (targetOwnerLedger) {
+      return Math.max(
+        0,
+        Math.min(ownerComputedBalance, roundQty(Number(targetOwnerLedger.availableBalance || 0)))
+      );
     }
-    return availableBalance;
-  }, [isTemporaryMode, targetOwnerLedger, availableBalance]);
+    return Math.max(0, ownerComputedBalance);
+  }, [
+    isTemporaryMode,
+    availableBalance,
+    editingIssue?.ownerUid,
+    selectedMapping?.ownerUid,
+    stockEntries,
+    dieselIssues,
+    creditNotes,
+    targetOwnerLedger,
+  ]);
 
   const maxEditableBalance = editingIssue
     ? roundQty(activeLedgerBalance + Number(editingIssue.quantity || 0))

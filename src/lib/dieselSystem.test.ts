@@ -18,6 +18,7 @@ import {
 } from './dieselWorkbookProcessor';
 import {
   aggregateDieselLedgers,
+  auditOpeningBalanceSources,
   calculateDieselBalanceFormula,
   deleteCreditNoteInMemory,
   deleteDieselIssueInMemory,
@@ -995,21 +996,33 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(stats.totalIssued, 0);
     assert.equal(stats.closingBalance, 4200);
 
-    // When all arrays are empty, fallbackLedger values are preserved
+    // When all saved transaction arrays are empty, NO fallback ledger balance may leak through (must be 0 L)
     const fallbackOnly = calculateDieselBalanceFormula([], [], [], {
-      id: 'op_1',
-      openingStock: 500,
-      totalAdded: 1000,
-      totalIssued: 250,
-      availableBalance: 1250,
-      ownerUid: 'op_1',
-      updatedBy: 'op_1',
+      id: 'main',
+      openingStock: 100,
+      totalAdded: 0,
+      totalIssued: 0,
+      availableBalance: 100,
+      ownerUid: 'legacy_uid',
+      updatedBy: 'legacy_uid',
     });
-    assert.equal(fallbackOnly.closingBalance, 1250);
+    assert.equal(fallbackOnly.openingStock, 0);
+    assert.equal(fallbackOnly.totalReceipts, 0);
+    assert.equal(fallbackOnly.totalIssued, 0);
+    assert.equal(fallbackOnly.closingBalance, 0);
 
-    // Multi-owner ledger aggregation preserves sums and prefers caller ownerUid
+    // Multi-owner ledger aggregation preserves sums, prefers caller ownerUid, and excludes legacy dieselLedger/main
     const combined = aggregateDieselLedgers(
       [
+        {
+          id: 'main',
+          openingStock: 100,
+          totalAdded: 0,
+          totalIssued: 0,
+          availableBalance: 100,
+          ownerUid: 'main',
+          updatedBy: 'legacy_migration',
+        },
         zeroedMasterLedger,
         {
           id: 'op_1',
@@ -1030,6 +1043,74 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(combined.totalAdded, 3000);
     assert.equal(combined.totalIssued, 400);
     assert.equal(combined.availableBalance, 3800);
+  });
+
+  it('audits opening balance sources and flags unbacked 100 L summary ledgers without displaying phantom balances', () => {
+    const phantomLedgers: DieselLedger[] = [
+      {
+        id: 'main',
+        openingStock: 100,
+        totalAdded: 0,
+        totalIssued: 0,
+        availableBalance: 100,
+        ownerUid: 'legacy_uid',
+        updatedBy: 'legacy_uid',
+      },
+      {
+        id: 'op_unbacked',
+        openingStock: 100,
+        totalAdded: 0,
+        totalIssued: 0,
+        availableBalance: 100,
+        ownerUid: 'op_unbacked',
+        updatedBy: 'op_unbacked',
+      },
+    ];
+
+    // No saved dieselStockEntries => 0 L authorized opening, both unbacked ledgers surfaced
+    const unbackedAudit = auditOpeningBalanceSources([], phantomLedgers, false);
+    assert.equal(unbackedAudit.totalAuthorizedOpening, 0);
+    assert.equal(unbackedAudit.openingEntries.length, 0);
+    assert.equal(unbackedAudit.unbackedLedgers.length, 2);
+
+    // Unauthorized entry missing performedByUid in permanent mode must not count as authorized opening
+    const unauthEntry: DieselStockEntry = {
+      id: 'dse_unauth',
+      transactionDate: '2026-12-01',
+      entryType: 'opening',
+      quantity: 100,
+      balanceAfter: 100,
+      supplierOrRef: 'Unverified',
+      remarks: 'Missing performedByUid',
+      ownerUid: 'op_unbacked',
+      performedByUid: '',
+      performedByEmail: '',
+    };
+    const unauthAudit = auditOpeningBalanceSources([unauthEntry], phantomLedgers, false);
+    assert.equal(unauthAudit.totalAuthorizedOpening, 0);
+    assert.equal(unauthAudit.openingEntries.length, 0);
+
+    // Genuine saved opening record with actor authorization counts accurately
+    const genuineEntry: DieselStockEntry = {
+      id: 'dse_open_real',
+      transactionDate: '2026-12-01',
+      entryType: 'opening',
+      quantity: 500,
+      balanceAfter: 500,
+      supplierOrRef: 'Opening Tank Dip',
+      remarks: 'Verified physical dip',
+      ownerUid: 'op_unbacked',
+      performedByUid: 'op_unbacked',
+      performedByEmail: 'operator@site.example',
+    };
+    const backedAudit = auditOpeningBalanceSources([genuineEntry], phantomLedgers, false);
+    assert.equal(backedAudit.totalAuthorizedOpening, 500);
+    assert.equal(backedAudit.openingEntries.length, 1);
+    assert.equal(backedAudit.openingEntries[0].id, 'dse_open_real');
+    assert.equal(backedAudit.openingEntries[0].performedByEmail, 'operator@site.example');
+    // dieselLedger/main is still flagged as unbacked legacy doc even when user ledger has a real entry
+    assert.equal(backedAudit.unbackedLedgers.length, 1);
+    assert.equal(backedAudit.unbackedLedgers[0].id, 'main');
   });
 
   it('formats JSON-serialized Firestore permission and offline errors cleanly and keeps receipt + equipment creation idempotent without duplicates', () => {

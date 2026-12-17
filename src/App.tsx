@@ -1323,6 +1323,7 @@ function AppShell() {
             <ReceiptView
               ledger={effectiveDieselLedger}
               ownLedger={effectiveOwnDieselLedger}
+              ledgers={effectiveDieselLedgers}
               writeOwnerUid={user.uid}
               isLoadingCloud={firestoreLoading}
               stockEntries={effectiveDieselEntries}

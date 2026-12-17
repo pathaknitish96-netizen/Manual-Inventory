@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
+import type { Timestamp } from 'firebase/firestore';
 import {
   AlertTriangle,
   Edit2,
   Eye,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -16,8 +18,11 @@ import {
   matchesDateFilter,
   todayISO,
 } from '../lib/dateFilter';
-import { formatFirestoreError } from '../lib/firebase';
-import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
+import { firebaseProjectMeta, formatFirestoreError } from '../lib/firebase';
+import {
+  auditOpeningBalanceSources,
+  calculateDieselBalanceFormula,
+} from '../lib/temporaryInventory';
 import {
   deleteDieselStockEntry,
   recordDieselStockEntry,
@@ -36,9 +41,21 @@ import {
 } from '../types/inventory';
 import { DateFilterBar } from './DateFilterBar';
 
+function formatAuditTimestamp(ts?: Timestamp): string {
+  if (!ts || typeof ts.toDate !== 'function') return '—';
+  return ts.toDate().toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 interface ReceiptViewProps {
   ledger: DieselLedger | null;
   ownLedger?: DieselLedger | null;
+  ledgers?: DieselLedger[];
   writeOwnerUid?: string;
   isLoadingCloud?: boolean;
   stockEntries: DieselStockEntry[];
@@ -72,6 +89,7 @@ interface ReceiptViewProps {
 export const ReceiptView: React.FC<ReceiptViewProps> = ({
   ledger,
   ownLedger,
+  ledgers,
   writeOwnerUid,
   isLoadingCloud = false,
   stockEntries,
@@ -87,7 +105,8 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
 }) => {
   const canWrite = isOperatorOrAboveRole(role);
   const effectiveWriteOwnerUid = writeOwnerUid || user.uid;
-  const targetLedger = ownLedger !== undefined ? ownLedger : ledger;
+  const _ownLedger = ownLedger;
+  void _ownLedger;
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<DieselStockEntry | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DieselStockEntry | null>(null);
@@ -109,24 +128,25 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
 
   const hasOpening = useMemo(() => {
     if (isTemporaryMode) {
-      return (
-        stockEntries.some((e) => e.entryType === 'opening') ||
-        Number(ledger?.openingStock || 0) > 0
-      );
+      return stockEntries.some((e) => e.entryType === 'opening');
     }
-    return (
-      stockEntries.some(
-        (e) =>
-          e.entryType === 'opening' &&
-          (!e.ownerUid || e.ownerUid === effectiveWriteOwnerUid)
-      ) || Number(targetLedger?.openingStock || 0) > 0
+    return stockEntries.some(
+      (e) =>
+        e.entryType === 'opening' &&
+        (!e.ownerUid || e.ownerUid === effectiveWriteOwnerUid)
     );
-  }, [isTemporaryMode, stockEntries, ledger?.openingStock, targetLedger?.openingStock, effectiveWriteOwnerUid]);
+  }, [isTemporaryMode, stockEntries, effectiveWriteOwnerUid]);
 
   const formulaStats = useMemo(
-    () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes, ledger),
-    [stockEntries, dieselIssues, creditNotes, ledger]
+    () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes),
+    [stockEntries, dieselIssues, creditNotes]
   );
+
+  const openingAudit = useMemo(() => {
+    const inspectLedgers =
+      ledgers && ledgers.length > 0 ? ledgers : ledger ? [ledger] : [];
+    return auditOpeningBalanceSources(stockEntries, inspectLedgers, isTemporaryMode);
+  }, [stockEntries, ledgers, ledger, isTemporaryMode]);
 
   const showSyncingPlaceholder =
     isLoadingCloud && !isTemporaryMode && stockEntries.length === 0 && !ledger;
@@ -348,6 +368,117 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         </div>
       </div>
 
+      {/* Unbacked Ledger Discrepancy Inspection (Read-Only, never displays unverified balance as 100 L) */}
+      {!isTemporaryMode && openingAudit.unbackedLedgers.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-semibold text-sm text-amber-950">
+                Unbacked Summary Ledger Excluded — Opening Balance Set to 0 L
+              </p>
+              <p className="text-amber-900 leading-relaxed">
+                Found a legacy or unbacked summary document in Firestore{' '}
+                <code className="bg-white/80 px-1 py-0.5 rounded border border-amber-200">
+                  dieselLedger
+                </code>{' '}
+                with no corresponding saved Opening Balance record in{' '}
+                <code className="bg-white/80 px-1 py-0.5 rounded border border-amber-200">
+                  dieselStockEntries
+                </code>
+                . Per policy, unbacked ledger summaries are excluded so Opening Balance reflects only verified saved records (0 L if none exist).
+              </p>
+            </div>
+          </div>
+          <div className="space-y-1.5 pl-6">
+            {openingAudit.unbackedLedgers.map((l) => (
+              <div
+                key={l.id || l.ownerUid}
+                className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-800 space-y-0.5"
+              >
+                <p>
+                  Project: <strong>{firebaseProjectMeta.projectId || '—'}</strong> · DB:{' '}
+                  <strong>{firebaseProjectMeta.firestoreDatabaseId || '—'}</strong>
+                </p>
+                <p>
+                  Doc: <strong>dieselLedger/{l.id || 'unknown'}</strong> · Ledger{' '}
+                  <code>openingStock</code>: <strong>{formatQty(l.openingStock)} L</strong> ·{' '}
+                  <code>availableBalance</code>: <strong>{formatQty(l.availableBalance)} L</strong>
+                </p>
+                <p>
+                  ownerUid: {l.ownerUid || '—'} · updatedBy: {l.updatedBy || '—'} · updatedAt:{' '}
+                  {formatAuditTimestamp(l.updatedAt)}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Saved Opening Balance Records & Audit Trail */}
+      {openingAudit.openingEntries.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-900">
+              Authorized Opening Balance &amp; Audit Trail ({openingAudit.openingEntries.length})
+            </h3>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {openingAudit.openingEntries.map((row) => (
+              <div
+                key={row.id}
+                className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="font-bold tabular-nums text-emerald-700">
+                      +{formatQty(row.quantity)} L
+                    </span>
+                    <span className="text-slate-500 tabular-nums text-xs">
+                      Date: {row.transactionDate}
+                    </span>
+                    {row.invoiceNumber && (
+                      <span className="font-mono text-xs text-blue-800">{row.invoiceNumber}</span>
+                    )}
+                    {row.supplier && (
+                      <span className="text-xs text-slate-700">· {row.supplier}</span>
+                    )}
+                  </div>
+                  <p className="text-[11px] font-mono text-slate-500 break-all">
+                    Doc: dieselStockEntries/{row.id} · Owner: {row.ownerUid || 'legacy'} · Recorded by:{' '}
+                    {row.performedByEmail || row.performedByUid || '—'} ({formatAuditTimestamp(row.createdAt)})
+                    {row.updatedByEmail
+                      ? ` · Updated by: ${row.updatedByEmail} (${formatAuditTimestamp(row.updatedAt)})`
+                      : ''}
+                  </p>
+                </div>
+                {canWrite && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEditForm(row)}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(row)}
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {!canWrite && (
         <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-700 flex items-center gap-2.5">
           <Eye className="w-4 h-4 text-blue-700 shrink-0" />
@@ -566,6 +697,10 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                     {row.remarks}
                   </p>
                 )}
+                <p className="text-[11px] font-mono text-slate-400 break-all">
+                  ID: {row.id} · By: {row.performedByEmail || row.performedByUid || '—'}
+                  {row.createdAt ? ` · ${formatAuditTimestamp(row.createdAt)}` : ''}
+                </p>
                 {canWrite && (
                   <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100">
                     <button
@@ -608,7 +743,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                     <th className="py-3 px-4">Supplier</th>
                     <th className="py-3 px-4 text-right">Quantity (L)</th>
                     <th className="py-3 px-4 text-right">Balance After (L)</th>
-                    <th className="py-3 px-4">Remarks</th>
+                    <th className="py-3 px-4">Remarks &amp; Audit Trail</th>
                     {canWrite && <th className="py-3 px-4 text-right">Actions</th>}
                   </tr>
                 </thead>
@@ -641,7 +776,15 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                       <td className="py-3 px-4 text-right tabular-nums text-slate-900 whitespace-nowrap">
                         {formatQty(row.balanceAfter)} L
                       </td>
-                      <td className="py-3 px-4 text-xs text-slate-600">{row.remarks || '—'}</td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        <div>{row.remarks || '—'}</div>
+                        <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                          ID: {row.id} · By: {row.updatedByEmail || row.performedByEmail || row.performedByUid || '—'}
+                          {(row.updatedAt || row.createdAt)
+                            ? ` · ${formatAuditTimestamp(row.updatedAt || row.createdAt)}`
+                            : ''}
+                        </div>
+                      </td>
                       {canWrite && (
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
