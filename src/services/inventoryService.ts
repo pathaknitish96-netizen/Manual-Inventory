@@ -237,8 +237,10 @@ export async function updateEquipmentVehicleMapping(
           updatedAt: serverTimestamp(),
         });
       } else {
-        tx.update(newEqIdxRef, {
+        tx.set(newEqIdxRef, {
+          mappingId: existing.id,
           code: equipmentNumber,
+          ownerUid,
           updatedAt: serverTimestamp(),
         });
       }
@@ -252,8 +254,10 @@ export async function updateEquipmentVehicleMapping(
           updatedAt: serverTimestamp(),
         });
       } else {
-        tx.update(newVehIdxRef, {
+        tx.set(newVehIdxRef, {
+          mappingId: existing.id,
           code: vehicleNumber,
+          ownerUid,
           updatedAt: serverTimestamp(),
         });
       }

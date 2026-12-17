@@ -20,8 +20,11 @@ import {
   roundQty,
   todayISO,
 } from '../lib/dateFilter';
-import { formatFirestoreError } from '../lib/firebase';
-import { calculateDieselBalanceFormula } from '../lib/temporaryInventory';
+import { firebaseProjectMeta, formatFirestoreError } from '../lib/firebase';
+import {
+  auditDieselLedgerDiscrepancies,
+  calculateDieselBalanceFormula,
+} from '../lib/temporaryInventory';
 import {
   deleteDieselIssue,
   issueDieselAtomic,
@@ -96,6 +99,8 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   const canIssue = isOperatorOrAboveRole(role);
   const [editingIssue, setEditingIssue] = useState<DieselIssue | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DieselIssue | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [issueDate, setIssueDate] = useState(todayISO());
   const [selectedMappingId, setSelectedMappingId] = useState('');
@@ -154,9 +159,20 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   }, [isTemporaryMode, ledger, ledgers, editingIssue?.ownerUid, selectedMapping?.ownerUid]);
 
   const formulaStats = useMemo(
-    () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes, ledger),
-    [stockEntries, dieselIssues, creditNotes, ledger]
+    () => calculateDieselBalanceFormula(stockEntries, dieselIssues, creditNotes),
+    [stockEntries, dieselIssues, creditNotes]
   );
+
+  const ledgerDiscrepancies = useMemo(() => {
+    const inspectLedgers =
+      ledgers && ledgers.length > 0 ? ledgers : ledger ? [ledger] : [];
+    return auditDieselLedgerDiscrepancies(
+      stockEntries,
+      dieselIssues,
+      inspectLedgers,
+      isTemporaryMode
+    ).filter((d) => d.unbackedIssued || d.unbackedBalance || d.unbackedAdded);
+  }, [stockEntries, dieselIssues, ledgers, ledger, isTemporaryMode]);
 
   const availableBalance = formulaStats.closingBalance;
   const activeLedgerBalance = useMemo(() => {
@@ -249,6 +265,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   }, [filteredIssues]);
 
   const startEdit = (issue: DieselIssue) => {
+    setFormError(null);
     setEditingIssue(issue);
     setIssueDate(issue.transactionDate);
     setSelectedMappingId(
@@ -260,6 +277,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   };
 
   const cancelEdit = () => {
+    setFormError(null);
     setEditingIssue(null);
     setIssueDate(todayISO());
     setSelectedMappingId('');
@@ -271,22 +289,29 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setFormError(null);
 
     if (!editingIssue && !selectedMapping) {
+      const msg = 'Select a valid paired Equipment Number or Vehicle Number first.';
+      setFormError(msg);
       onNotify({
         type: 'error',
-        text: 'Select a valid paired Equipment Number or Vehicle Number first.',
+        text: msg,
       });
       return;
     }
     if (!Number.isFinite(parsedIssueQty) || parsedIssueQty <= 0) {
-      onNotify({ type: 'error', text: 'Enter a valid Diesel Quantity in Litres.' });
+      const msg = 'Enter a valid Diesel Quantity in Litres.';
+      setFormError(msg);
+      onNotify({ type: 'error', text: msg });
       return;
     }
     if (parsedIssueQty > maxEditableBalance) {
+      const msg = `Insufficient diesel balance. Available: ${formatQty(maxEditableBalance)} L.`;
+      setFormError(msg);
       onNotify({
         type: 'error',
-        text: `Insufficient diesel balance. Available: ${formatQty(maxEditableBalance)} L.`,
+        text: msg,
       });
       return;
     }
@@ -363,9 +388,11 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         setIssueTxId(generateId('di'));
       }
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setFormError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setSubmitting(false);
@@ -375,6 +402,7 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
   const handleConfirmDelete = async () => {
     if (!confirmDelete || deleting) return;
     setDeleting(true);
+    setDeleteError(null);
     try {
       const nextBal = isTemporaryMode
         ? onTemporaryIssueDelete(confirmDelete.id)
@@ -390,10 +418,13 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
         cancelEdit();
       }
       setConfirmDelete(null);
+      setDeleteError(null);
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setDeleteError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setDeleting(false);
@@ -461,6 +492,47 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
           </p>
         </div>
       </div>
+
+      {!isTemporaryMode && ledgerDiscrepancies.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-semibold text-sm text-amber-950">
+                Unbacked Summary Ledger Excluded — Totals Computed From Verified Records Only
+              </p>
+              <p className="text-amber-900 leading-relaxed">
+                Found a Firestore{' '}
+                <code className="bg-white/80 px-1 py-0.5 rounded border border-amber-200">dieselLedger</code>{' '}
+                summary document whose counters do not have matching saved records in{' '}
+                <code className="bg-white/80 px-1 py-0.5 rounded border border-amber-200">dieselIssues</code> or{' '}
+                <code className="bg-white/80 px-1 py-0.5 rounded border border-amber-200">dieselStockEntries</code>.
+                Dashboard KPIs exclude unbacked summary counters so Total Issued and Available Diesel reflect saved transactions only.
+              </p>
+            </div>
+          </div>
+          <div className="space-y-1.5 pl-6">
+            {ledgerDiscrepancies.map(({ ledger: l }) => (
+              <div
+                key={l.id || l.ownerUid}
+                className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-800 space-y-0.5"
+              >
+                <p>
+                  Project: <strong>{firebaseProjectMeta.projectId || '—'}</strong> · DB:{' '}
+                  <strong>{firebaseProjectMeta.firestoreDatabaseId || '—'}</strong>
+                </p>
+                <p>
+                  Doc: <strong>dieselLedger/{l.id || 'unknown'}</strong> ·{' '}
+                  <code>openingStock</code>: <strong>{formatQty(l.openingStock)} L</strong> ·{' '}
+                  <code>totalAdded</code>: <strong>{formatQty(l.totalAdded)} L</strong> ·{' '}
+                  <code>totalIssued</code>: <strong>{formatQty(l.totalIssued)} L</strong> ·{' '}
+                  <code>availableBalance</code>: <strong>{formatQty(l.availableBalance)} L</strong>
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Diesel Issue Entry / Edit Form */}
       {!canIssue ? (
@@ -662,6 +734,15 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
                 Insufficient diesel balance. Maximum allowed for this transaction is{' '}
                 <strong>{formatQty(maxEditableBalance)} L</strong>.
               </span>
+            </div>
+          )}
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-800 break-words"
+            >
+              <strong>Save failed:</strong> {formError}
             </div>
           )}
 
@@ -900,11 +981,22 @@ export const DieselManagementView: React.FC<DieselManagementViewProps> = ({
                 </p>
               </div>
             </div>
+            {deleteError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 break-words"
+              >
+                <strong>Delete failed:</strong> {deleteError}
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
               <button
                 type="button"
                 disabled={deleting}
-                onClick={() => setConfirmDelete(null)}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setDeleteError(null);
+                }}
                 className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 Cancel

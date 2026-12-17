@@ -111,25 +111,31 @@ export function buildFirestoreErrorInfo(
 
 export function formatFirestoreError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error || 'Unknown database error');
+  const directCode = extractFirebaseErrorCode(error);
   try {
     const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
     if (parsed && typeof parsed.error === 'string') {
-      const code = parsed.code || '';
+      const code = parsed.code || directCode || '';
+      const pathLabel = parsed.path || 'Firestore';
       if (
         code === 'permission-denied' ||
         parsed.error.toLowerCase().includes('missing or insufficient permissions')
       ) {
-        return `Permission denied on ${parsed.path || 'Firestore'}: verify user role approval and deployed Firestore security rules.`;
+        return `Permission denied on ${pathLabel} (${code || 'permission-denied'}): verify user role approval, ownerUid scope, and deployed Firestore security rules.`;
       }
       if (code === 'unavailable' || parsed.error.toLowerCase().includes('offline')) {
-        return `Firestore is temporarily unreachable (${parsed.path || 'network'}). Check internet connection and retry.`;
+        return `Firestore is temporarily unreachable (${pathLabel}, ${code || 'unavailable'}). Check internet connection and retry.`;
       }
-      return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+      if (code === 'failed-precondition') {
+        return `Firestore query precondition failed on ${pathLabel} (${code}): ${parsed.error}`;
+      }
+      const codeTag = code ? ` [${code}]` : '';
+      return `${parsed.error} (${pathLabel}${codeTag})`;
     }
   } catch {
     // Raw message is already plain text
   }
-  return raw;
+  return directCode && !raw.includes(directCode) ? `[${directCode}] ${raw}` : raw;
 }
 
 export function recordFirestoreError(

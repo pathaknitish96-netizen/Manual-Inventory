@@ -151,6 +151,79 @@ export interface OpeningBalanceAuditSummary {
   unbackedLedgers: DieselLedger[];
 }
 
+export interface DieselLedgerDiscrepancy {
+  ledger: DieselLedger;
+  unbackedOpening: boolean;
+  unbackedAdded: boolean;
+  unbackedIssued: boolean;
+  unbackedBalance: boolean;
+}
+
+export function auditDieselLedgerDiscrepancies(
+  entries: DieselStockEntry[],
+  issues: DieselIssue[],
+  ledgers: DieselLedger[],
+  isTemporaryMode: boolean
+): DieselLedgerDiscrepancy[] {
+  if (isTemporaryMode) return [];
+
+  const discrepancies: DieselLedgerDiscrepancy[] = [];
+  for (const l of ledgers) {
+    const ownerId = l.ownerUid || l.id || '';
+    const isMain = l.id === 'main';
+    const ownerOpeningEntries = entries.filter(
+      (e) =>
+        e.entryType === 'opening' &&
+        Number(e.quantity || 0) > 0 &&
+        !!e.performedByUid &&
+        (isMain ? false : !e.ownerUid || !ownerId || e.ownerUid === ownerId)
+    );
+    const ownerReceipts = entries.filter(
+      (e) =>
+        e.entryType !== 'opening' &&
+        (isMain ? false : !e.ownerUid || !ownerId || e.ownerUid === ownerId)
+    );
+    const ownerIssues = issues.filter((i) =>
+      isMain ? false : !i.ownerUid || !ownerId || i.ownerUid === ownerId
+    );
+
+    const ledgerOpening = roundQty(Number(l.openingStock || 0));
+    const ledgerAdded = roundQty(Number(l.totalAdded || 0));
+    const ledgerIssued = roundQty(Number(l.totalIssued || 0));
+    const ledgerBalance = roundQty(Number(l.availableBalance || 0));
+
+    const savedOpening = roundQty(
+      ownerOpeningEntries.reduce((sum, e) => sum + Number(e.quantity || 0), 0)
+    );
+    const savedAdded = roundQty(
+      ownerReceipts.reduce(
+        (sum, e) => sum + (Number(e.quantity || 0) > 0 ? Number(e.quantity || 0) : 0),
+        0
+      )
+    );
+    const savedIssued = roundQty(
+      ownerIssues.reduce((sum, i) => sum + Number(i.quantity || 0), 0)
+    );
+
+    const unbackedOpening = ledgerOpening > 0 && (isMain || savedOpening === 0);
+    const unbackedAdded = ledgerAdded > 0 && (isMain || savedAdded === 0);
+    const unbackedIssued = ledgerIssued > 0 && (isMain || savedIssued === 0);
+    const unbackedBalance =
+      ledgerBalance > 0 && (isMain || (savedOpening === 0 && savedAdded === 0));
+
+    if (unbackedOpening || unbackedAdded || unbackedIssued || unbackedBalance) {
+      discrepancies.push({
+        ledger: l,
+        unbackedOpening,
+        unbackedAdded,
+        unbackedIssued,
+        unbackedBalance,
+      });
+    }
+  }
+  return discrepancies;
+}
+
 export function auditOpeningBalanceSources(
   entries: DieselStockEntry[],
   ledgers: DieselLedger[],
@@ -172,15 +245,14 @@ export function auditOpeningBalanceSources(
     return { openingEntries, totalAuthorizedOpening, unbackedLedgers: [] };
   }
 
-  const unbackedLedgers = ledgers.filter((l) => {
-    const ledgerOpening = Number(l.openingStock || 0);
-    if (ledgerOpening <= 0) return false;
-    if (l.id === 'main') return true;
-    const ownerId = l.ownerUid || l.id;
-    return !openingEntries.some(
-      (e) => !e.ownerUid || !ownerId || e.ownerUid === ownerId
-    );
-  });
+  const unbackedLedgers = auditDieselLedgerDiscrepancies(
+    entries,
+    [],
+    ledgers,
+    isTemporaryMode
+  )
+    .filter((d) => d.unbackedOpening)
+    .map((d) => d.ledger);
 
   return { openingEntries, totalAuthorizedOpening, unbackedLedgers };
 }

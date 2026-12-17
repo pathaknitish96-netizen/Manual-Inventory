@@ -154,22 +154,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [creditNotes, dateFilter]
   );
 
+  void dieselLedger;
+
   const balanceFormula = useMemo(
     () =>
       calculateDieselBalanceFormula(
         filteredEntries,
         filteredIssues,
-        filteredCreditNotes,
-        dateFilter.mode === 'all' && equipmentFilter === 'ALL' ? dieselLedger : null
+        filteredCreditNotes
       ),
-    [
-      filteredEntries,
-      filteredIssues,
-      filteredCreditNotes,
-      dateFilter.mode,
-      equipmentFilter,
-      dieselLedger,
-    ]
+    [filteredEntries, filteredIssues, filteredCreditNotes]
   );
 
   // 1. Daily Receipt totals by date

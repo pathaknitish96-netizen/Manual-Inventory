@@ -105,11 +105,13 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
 }) => {
   const canWrite = isOperatorOrAboveRole(role);
   const effectiveWriteOwnerUid = writeOwnerUid || user.uid;
-  const _ownLedger = ownLedger;
-  void _ownLedger;
+  const ownLedgerOpeningBlocked =
+    !isTemporaryMode && Number(ownLedger?.openingStock || 0) > 0;
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<DieselStockEntry | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DieselStockEntry | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [txDate, setTxDate] = useState(todayISO());
   const [entryType, setEntryType] = useState<StockMovementType>('addition');
@@ -179,8 +181,9 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
 
   const openAddForm = () => {
     setEditing(null);
+    setFormError(null);
     setTxDate(todayISO());
-    setEntryType(hasOpening ? 'addition' : 'opening');
+    setEntryType(hasOpening || ownLedgerOpeningBlocked ? 'addition' : 'opening');
     setInvoiceNumber('');
     setSupplier('');
     setQuantity('');
@@ -191,6 +194,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
 
   const openEditForm = (entry: DieselStockEntry) => {
     setEditing(entry);
+    setFormError(null);
     setTxDate(entry.transactionDate);
     setEntryType(entry.entryType);
     setInvoiceNumber(entry.invoiceNumber || '');
@@ -203,9 +207,12 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setFormError(null);
     const qty = Number(quantity);
     if (!Number.isFinite(qty) || (entryType !== 'adjustment' && qty <= 0) || qty === 0) {
-      onNotify({ type: 'error', text: 'Enter a valid Diesel Quantity in Litres.' });
+      const msg = 'Enter a valid Diesel Quantity in Litres.';
+      setFormError(msg);
+      onNotify({ type: 'error', text: msg });
       return;
     }
 
@@ -272,11 +279,14 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
       }
       setShowForm(false);
       setEditing(null);
+      setFormError(null);
       setTxId(generateId('dse'));
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setFormError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setSubmitting(false);
@@ -286,6 +296,7 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
   const handleConfirmDelete = async () => {
     if (!confirmDelete || deleting) return;
     setDeleting(true);
+    setDeleteError(null);
     try {
       const nextBal = isTemporaryMode
         ? onTemporaryDelete(confirmDelete.id)
@@ -302,10 +313,13 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
         setEditing(null);
       }
       setConfirmDelete(null);
+      setDeleteError(null);
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setDeleteError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setDeleting(false);
@@ -503,134 +517,155 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                     : 'Edit Diesel Receipt'
                 : 'New Diesel Receipt'}
             </h3>
-            <button
-              type="button"
-              onClick={() => {
-                setShowForm(false);
-                setEditing(null);
-              }}
-              className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
-              aria-label="Close receipt form"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label htmlFor="rc-date" className="block text-sm font-medium text-slate-700 mb-1">
-                Receipt Date <span className="text-red-600">*</span>
-              </label>
-              <input
-                id="rc-date"
-                type="date"
-                required
-                value={txDate}
-                onChange={(e) => setTxDate(e.target.value)}
-                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
-              />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowForm(false);
+                  setEditing(null);
+                  setFormError(null);
+                }}
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                aria-label="Close receipt form"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            {!editing && (
-              <div>
-                <label htmlFor="rc-type" className="block text-sm font-medium text-slate-700 mb-1">
-                  Entry Type <span className="text-red-600">*</span>
-                </label>
-                <select
-                  id="rc-type"
-                  value={entryType}
-                  onChange={(e) => setEntryType(e.target.value as StockMovementType)}
-                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                >
-                  {!hasOpening && <option value="opening">Opening Stock</option>}
-                  <option value="addition">Diesel Receipt</option>
-                  <option value="adjustment">Stock Adjustment (+/-)</option>
-                </select>
+            {!editing && !hasOpening && ownLedgerOpeningBlocked && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                Note: Your server summary document (<code className="font-mono">dieselLedger/{ownLedger?.id}</code>) currently has{' '}
+                <strong>openingStock: {formatQty(Number(ownLedger?.openingStock || 0))} L</strong> without a matching saved opening record, so Firestore rules block creating a new Opening Stock entry on this ledger. Use{' '}
+                <strong>Diesel Receipt</strong> to record fuel receipts.
               </div>
             )}
 
-            <div>
-              <label htmlFor="rc-qty" className="block text-sm font-medium text-slate-700 mb-1">
-                Diesel Quantity (Litres) <span className="text-red-600">*</span>
-              </label>
-              <input
-                id="rc-qty"
-                type="number"
-                step="any"
-                required
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
-                placeholder={entryType === 'adjustment' ? 'e.g. -50 or 100' : 'e.g. 2000'}
-                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
-              />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="rc-date" className="block text-sm font-medium text-slate-700 mb-1">
+                  Receipt Date <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="rc-date"
+                  type="date"
+                  required
+                  value={txDate}
+                  onChange={(e) => setTxDate(e.target.value)}
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              {!editing && (
+                <div>
+                  <label htmlFor="rc-type" className="block text-sm font-medium text-slate-700 mb-1">
+                    Entry Type <span className="text-red-600">*</span>
+                  </label>
+                  <select
+                    id="rc-type"
+                    value={entryType}
+                    onChange={(e) => setEntryType(e.target.value as StockMovementType)}
+                    className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  >
+                    {!hasOpening && !ownLedgerOpeningBlocked && (
+                      <option value="opening">Opening Stock</option>
+                    )}
+                    <option value="addition">Diesel Receipt</option>
+                    <option value="adjustment">Stock Adjustment (+/-)</option>
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="rc-qty" className="block text-sm font-medium text-slate-700 mb-1">
+                  Diesel Quantity (Litres) <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="rc-qty"
+                  type="number"
+                  step="any"
+                  required
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  placeholder={entryType === 'adjustment' ? 'e.g. -50 or 100' : 'e.g. 2000'}
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="rc-inv" className="block text-sm font-medium text-slate-700 mb-1">
+                  Receipt Reference / Invoice No.
+                </label>
+                <input
+                  id="rc-inv"
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.INVOICE_MAX}
+                  value={invoiceNumber}
+                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  placeholder="e.g. INV-2026-084"
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="rc-sup" className="block text-sm font-medium text-slate-700 mb-1">
+                  Supplier
+                </label>
+                <input
+                  id="rc-sup"
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.SUPPLIER_MAX}
+                  value={supplier}
+                  onChange={(e) => setSupplier(e.target.value)}
+                  placeholder="e.g. IndianOil Bulk Depot"
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="rc-rem" className="block text-sm font-medium text-slate-700 mb-1">
+                  Remarks
+                </label>
+                <input
+                  id="rc-rem"
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.REMARKS_MAX}
+                  value={remarks}
+                  onChange={(e) => setRemarks(e.target.value)}
+                  placeholder="Tanker number, dip reading, or notes"
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
             </div>
 
-            <div>
-              <label htmlFor="rc-inv" className="block text-sm font-medium text-slate-700 mb-1">
-                Receipt Reference / Invoice No.
-              </label>
-              <input
-                id="rc-inv"
-                type="text"
-                maxLength={SCHEMA_LIMITS.INVOICE_MAX}
-                value={invoiceNumber}
-                onChange={(e) => setInvoiceNumber(e.target.value)}
-                placeholder="e.g. INV-2026-084"
-                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
-              />
-            </div>
+            {formError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 break-words"
+              >
+                <strong>Save failed:</strong> {formError}
+              </div>
+            )}
 
-            <div>
-              <label htmlFor="rc-sup" className="block text-sm font-medium text-slate-700 mb-1">
-                Supplier
-              </label>
-              <input
-                id="rc-sup"
-                type="text"
-                maxLength={SCHEMA_LIMITS.SUPPLIER_MAX}
-                value={supplier}
-                onChange={(e) => setSupplier(e.target.value)}
-                placeholder="e.g. IndianOil Bulk Depot"
-                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-              />
+            <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowForm(false);
+                  setEditing(null);
+                  setFormError(null);
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="min-h-[44px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-sm font-semibold text-white transition-colors"
+              >
+                {submitting ? 'Saving...' : editing ? 'Update Receipt' : 'Save Receipt'}
+              </button>
             </div>
-
-            <div>
-              <label htmlFor="rc-rem" className="block text-sm font-medium text-slate-700 mb-1">
-                Remarks
-              </label>
-              <input
-                id="rc-rem"
-                type="text"
-                maxLength={SCHEMA_LIMITS.REMARKS_MAX}
-                value={remarks}
-                onChange={(e) => setRemarks(e.target.value)}
-                placeholder="Tanker number, dip reading, or notes"
-                className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => {
-                setShowForm(false);
-                setEditing(null);
-              }}
-              className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="min-h-[44px] px-5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-sm font-semibold text-white transition-colors"
-            >
-              {submitting ? 'Saving...' : editing ? 'Update Receipt' : 'Save Receipt'}
-            </button>
-          </div>
-        </form>
+          </form>
       )}
 
       {/* Search & Date Filter */}
@@ -840,27 +875,38 @@ export const ReceiptView: React.FC<ReceiptViewProps> = ({
                 </p>
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setConfirmDelete(null)}
-                className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={handleConfirmDelete}
-                className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-semibold text-white"
-              >
-                {deleting ? 'Deleting...' : 'Delete Receipt'}
-              </button>
+              {deleteError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 break-words"
+                >
+                  <strong>Delete failed:</strong> {deleteError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => {
+                    setConfirmDelete(null);
+                    setDeleteError(null);
+                  }}
+                  className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleConfirmDelete}
+                  className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-semibold text-white"
+                >
+                  {deleting ? 'Deleting...' : 'Delete Receipt'}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
     </div>
   );
 };

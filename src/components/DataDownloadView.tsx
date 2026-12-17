@@ -192,9 +192,11 @@ export const DataDownloadView: React.FC<DataDownloadViewProps> = ({
     }
   };
 
+  void ledger;
+
   const formulaStats = useMemo(
-    () => calculateDieselBalanceFormula(receipts, issues, creditNotes, ledger),
-    [receipts, issues, creditNotes, ledger]
+    () => calculateDieselBalanceFormula(receipts, issues, creditNotes),
+    [receipts, issues, creditNotes]
   );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {

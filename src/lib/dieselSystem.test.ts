@@ -18,6 +18,7 @@ import {
 } from './dieselWorkbookProcessor';
 import {
   aggregateDieselLedgers,
+  auditDieselLedgerDiscrepancies,
   auditOpeningBalanceSources,
   calculateDieselBalanceFormula,
   deleteCreditNoteInMemory,
@@ -32,7 +33,7 @@ import {
   upsertMappingsInMemory,
 } from './temporaryInventory';
 import { formatFirestoreError } from './firebase';
-import type { DieselLedger, DieselStockEntry, EquipmentVehicleMapping } from '../types/inventory';
+import type { DieselIssue, DieselLedger, DieselStockEntry, EquipmentVehicleMapping } from '../types/inventory';
 
 const ACTOR = { uid: 'uid_op_test', email: 'operator@site.example' };
 
@@ -1149,6 +1150,131 @@ describe('Diesel Workbook Processor & Reconciliation Suite', () => {
     assert.equal(repeatMap.mappings.length, 1);
     assert.equal(repeatMap.updated, 1);
     assert.equal(repeatMap.created, 0);
+  });
+
+  it('detects unbacked 100 L opening / 20.01 L issued summary ledgers and keeps Add/Edit/Delete balance formulas consistent', () => {
+    const staleLedger: DieselLedger = {
+      id: 'op_stale',
+      openingStock: 100,
+      totalAdded: 0,
+      totalIssued: 20.01,
+      availableBalance: 0,
+      ownerUid: 'op_stale',
+      updatedBy: 'op_stale',
+    };
+
+    const discrepancies = auditDieselLedgerDiscrepancies([], [], [staleLedger], false);
+    assert.equal(discrepancies.length, 1);
+    assert.equal(discrepancies[0].unbackedOpening, true);
+    assert.equal(discrepancies[0].unbackedAdded, false);
+    assert.equal(discrepancies[0].unbackedIssued, true);
+    assert.equal(discrepancies[0].unbackedBalance, false);
+
+    // Formula stays 0 L across all dashboard cards when no verified records exist
+    const emptyBalance = calculateDieselBalanceFormula([], [], [], staleLedger);
+    assert.deepEqual(emptyBalance, {
+      openingStock: 0,
+      totalReceipts: 0,
+      creditNoteAdjustment: 0,
+      totalIssued: 0,
+      closingBalance: 0,
+    });
+
+    // Add receipt -> Add issue -> Edit issue -> Delete issue -> Delete receipt recalculates consistently
+    let entries: DieselStockEntry[] = [];
+    let issues: DieselIssue[] = [];
+    let creditNotes = [] as ReturnType<typeof recordDieselStockInMemory>['creditNotes'];
+
+    const afterReceipt = recordDieselStockInMemory(
+      entries,
+      issues,
+      creditNotes,
+      {
+        transactionDate: '2026-12-10',
+        entryType: 'addition',
+        quantity: 250,
+        supplierOrRef: 'INV-900',
+        remarks: 'Tanker receipt',
+      },
+      { uid: 'op_stale', email: 'operator@site.example' }
+    );
+    entries = afterReceipt.entries;
+    issues = afterReceipt.issues;
+    creditNotes = afterReceipt.creditNotes;
+
+    const afterIssue = issueDieselInMemory(
+      entries,
+      issues,
+      creditNotes,
+      {
+        transactionDate: '2026-12-11',
+        equipmentNumber: 'EX-55',
+        vehicleNumber: 'PB-10-EX-55',
+        quantity: 40,
+        meterReading: '1010',
+        remarks: 'Shift A',
+      },
+      { uid: 'op_stale', email: 'operator@site.example' }
+    );
+    entries = afterIssue.entries;
+    issues = afterIssue.issues;
+
+    let balance = calculateDieselBalanceFormula(entries, issues, creditNotes, staleLedger);
+    assert.equal(balance.openingStock, 0);
+    assert.equal(balance.totalReceipts, 250);
+    assert.equal(balance.totalIssued, 40);
+    assert.equal(balance.closingBalance, 210);
+
+    const issueId = issues[0].id;
+    const afterUpdate = updateDieselIssueInMemory(
+      entries,
+      issues,
+      creditNotes,
+      issueId,
+      {
+        transactionDate: '2026-12-11',
+        quantity: 55.5,
+        meterReading: '1012',
+        remarks: 'Corrected dip',
+      },
+      'op_stale'
+    );
+    entries = afterUpdate.entries;
+    issues = afterUpdate.issues;
+
+    balance = calculateDieselBalanceFormula(entries, issues, creditNotes, staleLedger);
+    assert.equal(balance.totalIssued, 55.5);
+    assert.equal(balance.closingBalance, 194.5);
+
+    const afterDelIssue = deleteDieselIssueInMemory(
+      entries,
+      issues,
+      creditNotes,
+      issueId,
+      'op_stale'
+    );
+    entries = afterDelIssue.entries;
+    issues = afterDelIssue.issues;
+
+    const afterDelReceipt = deleteDieselStockInMemory(
+      entries,
+      issues,
+      creditNotes,
+      entries[0].id,
+      'op_stale'
+    );
+    entries = afterDelReceipt.entries;
+    issues = afterDelReceipt.issues;
+    creditNotes = afterDelReceipt.creditNotes;
+
+    const postDelete = calculateDieselBalanceFormula(entries, issues, creditNotes, staleLedger);
+    assert.deepEqual(postDelete, {
+      openingStock: 0,
+      totalReceipts: 0,
+      creditNoteAdjustment: 0,
+      totalIssued: 0,
+      closingBalance: 0,
+    });
   });
 });
 

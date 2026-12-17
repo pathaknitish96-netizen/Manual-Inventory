@@ -91,6 +91,9 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [uploadingExcel, setUploadingExcel] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<{
     fileName: string;
     rows: { equipmentNumber: string; vehicleNumber: string; description: string }[];
@@ -113,6 +116,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   }, [mappings, search]);
 
   const openAdd = () => {
+    setFormError(null);
     setEditing(null);
     setEquipmentNumber('');
     setVehicleNumber('');
@@ -121,6 +125,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   };
 
   const openEdit = (item: EquipmentVehicleMapping) => {
+    setFormError(null);
     setEditing(item);
     setEquipmentNumber(item.equipmentNumber);
     setVehicleNumber(item.vehicleNumber);
@@ -131,6 +136,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setFormError(null);
     setSubmitting(true);
     try {
       if (editing) {
@@ -163,10 +169,13 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
       }
       setShowForm(false);
       setEditing(null);
+      setFormError(null);
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setFormError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setSubmitting(false);
@@ -176,6 +185,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   const handleConfirmDelete = async () => {
     if (!confirmDelete || deleting) return;
     setDeleting(true);
+    setDeleteError(null);
     try {
       if (isTemporaryMode) {
         onTemporaryDelete(confirmDelete);
@@ -187,10 +197,13 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
         text: `Deleted mapping ${confirmDelete.equipmentNumber} ↔ ${confirmDelete.vehicleNumber}. Historical diesel issues remain intact.`,
       });
       setConfirmDelete(null);
+      setDeleteError(null);
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setDeleteError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setDeleting(false);
@@ -220,6 +233,7 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
   const handleConfirmExcelImport = async () => {
     if (!importPreview || importPreview.rows.length === 0 || uploadingExcel) return;
     setUploadingExcel(true);
+    setImportError(null);
     try {
       if (isTemporaryMode) {
         const res = onTemporaryBulkImport(importPreview.rows);
@@ -231,16 +245,25 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
         });
       } else {
         const res = await importEquipmentVehicleMappingsBulk(importPreview.rows, user);
+        if (res.created + res.updated === 0 && res.errors.length > 0) {
+          const msg = res.errors.slice(0, 3).join(' | ');
+          setImportError(msg);
+          onNotify({ type: 'error', text: msg });
+          return;
+        }
         onNotify({
           type: res.created + res.updated > 0 ? 'success' : 'error',
           text: `Saved ${res.created} new, updated ${res.updated}, skipped ${res.skipped} pair(s).`,
         });
       }
       setImportPreview(null);
+      setImportError(null);
     } catch (err) {
+      const msg = formatFirestoreError(err);
+      setImportError(msg);
       onNotify({
         type: 'error',
-        text: formatFirestoreError(err),
+        text: msg,
       });
     } finally {
       setUploadingExcel(false);
@@ -373,10 +396,22 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
             </div>
           )}
 
+          {importError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 break-words"
+            >
+              <strong>Import failed:</strong> {importError}
+            </div>
+          )}
+
           <div className="flex justify-end gap-2.5">
             <button
               type="button"
-              onClick={() => setImportPreview(null)}
+              onClick={() => {
+                setImportPreview(null);
+                setImportError(null);
+              }}
               className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700"
             >
               Cancel
@@ -464,10 +499,22 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
             </div>
           </div>
 
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 break-words"
+            >
+              <strong>Save failed:</strong> {formError}
+            </div>
+          )}
+
           <div className="flex items-center justify-end gap-3 pt-1">
             <button
               type="button"
-              onClick={() => setShowForm(false)}
+              onClick={() => {
+                setShowForm(false);
+                setFormError(null);
+              }}
               className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               Cancel
@@ -587,11 +634,22 @@ export const EquipmentVehicleMaster: React.FC<EquipmentVehicleMasterProps> = ({
                 </p>
               </div>
             </div>
+            {deleteError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 break-words"
+              >
+                <strong>Delete failed:</strong> {deleteError}
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
               <button
                 type="button"
                 disabled={deleting}
-                onClick={() => setConfirmDelete(null)}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setDeleteError(null);
+                }}
                 className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 Cancel
